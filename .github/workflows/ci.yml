@@ -1,0 +1,28 @@
+name: CI
+
+on:
+  push:
+    branches: [master, feat/*]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Avant
+        run: |
+          curl -fsSL https://github.com/avant-lang/avant/releases/download/v0.86.0/avant-linux-x86_64.tar.gz -o /tmp/avant.tar.gz
+          mkdir -p "$HOME/.avant"
+          tar -xzf /tmp/avant.tar.gz -C "$HOME/.avant" --strip-components=1
+          echo "$HOME/.avant/bin" >> "$GITHUB_PATH"
+
+      - name: Format check
+        run: avant format --check
+
+      - name: Unit & Official BSON Corpus Specification Tests with Coverage
+        run: avant test --coverage tests/
+
+      - name: Mutation Testing
+        run: avant test --mutate --jobs 4 --mutate-filter bson/ --mutate-min 75 tests/

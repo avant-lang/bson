@@ -1,0 +1,53 @@
+// Single-import public facade for pure-Avant BSON 1.1.
+// Usage: `import bson`
+
+pub import bson.types {
+  Binary,
+  BsonError,
+  BsonValue,
+  Code,
+  CodeWithScope,
+  DateTime,
+  DbPointer,
+  Decimal128,
+  Document,
+  ObjectId,
+  Regex,
+  subtype_binary_old,
+  subtype_column,
+  subtype_encrypted,
+  subtype_function,
+  subtype_generic,
+  subtype_md5,
+  subtype_sensitive,
+  subtype_user,
+  subtype_uuid,
+  subtype_uuid_old,
+  subtype_vector,
+  type_array,
+  type_binary,
+  type_bool,
+  type_code,
+  type_code_w_scope,
+  type_datetime,
+  type_dbpointer,
+  type_decimal128,
+  type_document,
+  type_double,
+  type_int32,
+  type_int64,
+  type_max_key,
+  type_min_key,
+  type_null,
+  type_oid,
+  type_regex,
+  type_string,
+  type_symbol,
+  type_timestamp,
+  type_undefined,
+  Symbol,
+  Timestamp
+}
+pub import bson.codec { BsonIter, BsonWriter, decode, encode, sort_regex_options }
+pub import bson.decimal128 { format_decimal128, parse_decimal128 }
+pub import bson.extjson { from_extjson, to_extjson }

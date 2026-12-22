@@ -1,0 +1,860 @@
+// Pure-Avant BSON 1.1 binary encoder, zero-copy decoder, and streaming BsonWriter.
+// Uses Avant's LLVM-inlined `Buf.push_i32_le`/`push_i64_le`/`write_u32_le` and
+// `Bytes.read_*_le` primitives for zero-allocation hot paths.
+
+import bson.types {
+  Binary,
+  BsonError,
+  BsonValue,
+  Code,
+  CodeWithScope,
+  DateTime,
+  DbPointer,
+  Decimal128,
+  Document,
+  ObjectId,
+  Regex,
+  subtype_binary_old,
+  Symbol,
+  type_array,
+  type_binary,
+  type_bool,
+  type_code,
+  type_code_w_scope,
+  type_datetime,
+  type_dbpointer,
+  type_decimal128,
+  type_document,
+  type_double,
+  type_int32,
+  type_int64,
+  type_max_key,
+  type_min_key,
+  type_null,
+  type_oid,
+  type_regex,
+  type_string,
+  type_symbol,
+  type_timestamp,
+  type_undefined,
+  Timestamp
+}
+
+const max_depth = 128
+const int32_min = -2147483648
+const int32_max = 2147483647
+const uint32_max = 4294967295
+
+// Precomputed small array keys avoid Int -> String allocation on hot paths.
+const small_keys = [
+  "0", "1", "2", "3", "4", "5", "6", "7",
+  "8", "9", "10", "11", "12", "13", "14", "15",
+  "16", "17", "18", "19", "20", "21", "22", "23",
+  "24", "25", "26", "27", "28", "29", "30", "31"
+]
+
+fn array_key(i: Int): String {
+  if i >= 0 && i < 32 {
+    return small_keys[i]
+  }
+  "${i}"
+}
+
+fn has_nul(s: String): Bool {
+  bs = s.bytes
+  for i in 0..bs.size {
+    if bs[i] == 0 {
+      return true
+    }
+  }
+  false
+}
+
+pub fn sort_regex_options(opts: String): String {
+  if opts.size <= 1 {
+    return opts
+  }
+  bs = opts.bytes
+  arr: Array(Int) = []
+  for i in 0..bs.size {
+    arr.push(bs[i])
+  }
+  // Insertion sort (regex options are <= 6 bytes)
+  for i in 1..arr.size {
+    key = arr[i]
+    j = i - 1
+    while j >= 0 && arr[j] > key {
+      arr[j + 1] = arr[j]
+      j -= 1
+    }
+    arr[j + 1] = key
+  }
+  buf = Buf.new(arr.size)
+  for b in arr {
+    buf.push_byte(b)
+  }
+  buf.to_s()
+}
+
+fn push_u64_le(buf: Buf, v: UInt64) {
+  lo32 = (v & 4294967295u64).to_i()
+  hi32 = ((v >> 32u64) & 4294967295u64).to_i()
+  buf.push_i32_le(lo32)
+  buf.push_i32_le(hi32)
+}
+
+fn validate_cstring(s: String): Void | BsonError {
+  if has_nul(s) {
+    return BsonError { msg: "BSON cstring cannot contain embedded NUL byte" }
+  }
+  if !s.is_utf8() {
+    return BsonError { msg: "BSON cstring is not valid UTF-8" }
+  }
+}
+
+fn validate_bson_string(s: String): Void | BsonError {
+  if !s.is_utf8() {
+    return BsonError { msg: "BSON string is not valid UTF-8" }
+  }
+  if s.size >= int32_max {
+    return BsonError { msg: "BSON string exceeds 2 GiB limit" }
+  }
+}
+
+fn push_cstring_raw(buf: Buf, s: String) {
+  buf.push_str(s)
+  buf.push_byte(0)
+}
+
+fn push_bson_string_raw(buf: Buf, s: String) {
+  buf.push_i32_le(s.size + 1)
+  buf.push_str(s)
+  buf.push_byte(0)
+}
+
+fn push_cstring(buf: Buf, s: String): Void | BsonError {
+  validate_cstring(s)?
+  push_cstring_raw(buf, s)
+}
+
+fn push_bson_string(buf: Buf, s: String): Void | BsonError {
+  validate_bson_string(s)?
+  push_bson_string_raw(buf, s)
+}
+
+// High-performance streaming BSON writer over a single growable `Buf`.
+pub class BsonWriter {
+  pub buf: Buf
+
+  pub fn initialize(cap: Int = 128) {
+    self.buf = Buf.new(cap)
+  }
+
+  pub fn begin_doc: Int {
+    start = self.buf.size
+    self.buf.push_i32_le(0)
+    start
+  }
+
+  pub fn end_doc(start: Int): Void | BsonError {
+    if start < 0 || start + 4 > self.buf.size {
+      return BsonError { msg: "invalid BSON document start offset: ${start}" }
+    }
+    total = self.buf.size - start + 1
+    if total > int32_max {
+      return BsonError { msg: "BSON document exceeds 2 GiB limit" }
+    }
+    self.buf.push_byte(0)
+    self.buf.write_u32_le(start, total)
+  }
+
+  pub fn write_double(key: String, v: Float64): Void | BsonError {
+    validate_cstring(key)?
+    self.buf.push_byte(type_double)
+    push_cstring_raw(self.buf, key)
+    push_u64_le(self.buf, v.to_bits())
+  }
+
+  pub fn write_string(key: String, v: String): Void | BsonError {
+    validate_cstring(key)?
+    validate_bson_string(v)?
+    self.buf.push_byte(type_string)
+    push_cstring_raw(self.buf, key)
+    push_bson_string_raw(self.buf, v)
+  }
+
+  pub fn write_bool(key: String, v: Bool): Void | BsonError {
+    validate_cstring(key)?
+    self.buf.push_byte(type_bool)
+    push_cstring_raw(self.buf, key)
+    self.buf.push_byte(if v { 1 } else { 0 })
+  }
+
+  pub fn write_null(key: String): Void | BsonError {
+    validate_cstring(key)?
+    self.buf.push_byte(type_null)
+    push_cstring_raw(self.buf, key)
+  }
+
+  pub fn write_int32(key: String, v: Int): Void | BsonError {
+    if v < int32_min || v > int32_max {
+      return BsonError { msg: "int32 value out of range: ${v}" }
+    }
+    validate_cstring(key)?
+    self.buf.push_byte(type_int32)
+    push_cstring_raw(self.buf, key)
+    self.buf.push_i32_le(v)
+  }
+
+  pub fn write_int64(key: String, v: Int): Void | BsonError {
+    validate_cstring(key)?
+    self.buf.push_byte(type_int64)
+    push_cstring_raw(self.buf, key)
+    self.buf.push_i64_le(v)
+  }
+
+  pub fn write_oid(key: String, oid: ObjectId): Void | BsonError {
+    if oid.bytes.size != 12 {
+      return BsonError { msg: "ObjectId must be 12 bytes" }
+    }
+    validate_cstring(key)?
+    self.buf.push_byte(type_oid)
+    push_cstring_raw(self.buf, key)
+    self.buf.push_bytes(oid.bytes)
+  }
+
+  pub fn write_datetime(key: String, dt: DateTime): Void | BsonError {
+    validate_cstring(key)?
+    self.buf.push_byte(type_datetime)
+    push_cstring_raw(self.buf, key)
+    self.buf.push_i64_le(dt.ms)
+  }
+
+  pub fn write_binary(key: String, bin: Binary): Void | BsonError {
+    if bin.subtype < 0 || bin.subtype > 255 {
+      return BsonError { msg: "invalid BSON binary subtype: ${bin.subtype}" }
+    }
+    max_bin = if bin.subtype == subtype_binary_old { int32_max - 4 } else { int32_max }
+    if bin.data.size > max_bin {
+      return BsonError { msg: "BSON binary exceeds 2 GiB limit" }
+    }
+    validate_cstring(key)?
+    self.buf.push_byte(type_binary)
+    push_cstring_raw(self.buf, key)
+    if bin.subtype == subtype_binary_old {
+      self.buf.push_i32_le(bin.data.size + 4)
+      self.buf.push_byte(subtype_binary_old)
+      self.buf.push_i32_le(bin.data.size)
+      self.buf.push_bytes(bin.data)
+    } else {
+      self.buf.push_i32_le(bin.data.size)
+      self.buf.push_byte(bin.subtype)
+      self.buf.push_bytes(bin.data)
+    }
+  }
+
+  pub fn write_value(key: String, val: BsonValue, depth: Int = 0): Void | BsonError {
+    if depth > max_depth {
+      return BsonError { msg: "BSON maximum nesting depth exceeded" }
+    }
+    switch val {
+      case double (f) {
+        self.write_double(key, f)?
+      }
+      case str (s) {
+        self.write_string(key, s)?
+      }
+      case doc (d) {
+        self.buf.push_byte(type_document)
+        push_cstring(self.buf, key)?
+        self.write_document(d, depth + 1)?
+      }
+      case arr (items) {
+        self.buf.push_byte(type_array)
+        push_cstring(self.buf, key)?
+        st = self.begin_doc()
+        for i, item in items {
+          self.write_value(array_key(i), item, depth + 1)?
+        }
+        self.end_doc(st)?
+      }
+      case bin (b) {
+        self.write_binary(key, b)?
+      }
+      case undef {
+        self.buf.push_byte(type_undefined)
+        push_cstring(self.buf, key)?
+      }
+      case oid (o) {
+        self.write_oid(key, o)?
+      }
+      case bool_val (b) {
+        self.write_bool(key, b)?
+      }
+      case datetime (dt) {
+        self.write_datetime(key, dt)?
+      }
+      case null_val {
+        self.write_null(key)?
+      }
+      case regex (re) {
+        self.buf.push_byte(type_regex)
+        push_cstring(self.buf, key)?
+        push_cstring(self.buf, re.pattern)?
+        push_cstring(self.buf, sort_regex_options(re.options))?
+      }
+      case dbpointer (dbp) {
+        if dbp.oid.bytes.size != 12 {
+          return BsonError { msg: "DbPointer ObjectId must be 12 bytes" }
+        }
+        self.buf.push_byte(type_dbpointer)
+        push_cstring(self.buf, key)?
+        push_bson_string(self.buf, dbp.ref_ns)?
+        self.buf.push_bytes(dbp.oid.bytes)
+      }
+      case code (c) {
+        self.buf.push_byte(type_code)
+        push_cstring(self.buf, key)?
+        push_bson_string(self.buf, c.code)?
+      }
+      case symbol (sym) {
+        self.buf.push_byte(type_symbol)
+        push_cstring(self.buf, key)?
+        push_bson_string(self.buf, sym.value)?
+      }
+      case code_w_scope (cws) {
+        validate_cstring(key)?
+        validate_bson_string(cws.code)?
+        self.buf.push_byte(type_code_w_scope)
+        push_cstring_raw(self.buf, key)
+        cws_start = self.buf.size
+        self.buf.push_i32_le(0)
+        push_bson_string_raw(self.buf, cws.code)
+        self.write_document(cws.scope, depth + 1)?
+        cws_len = self.buf.size - cws_start
+        if cws_len > int32_max {
+          return BsonError { msg: "BSON code_w_scope exceeds 2 GiB limit" }
+        }
+        self.buf.write_u32_le(cws_start, cws_len)
+      }
+      case int32 (n) {
+        self.write_int32(key, n)?
+      }
+      case timestamp (ts) {
+        if ts.t < 0 || ts.t > uint32_max || ts.i < 0 || ts.i > uint32_max {
+          return BsonError { msg: "Timestamp t/i out of uint32 range" }
+        }
+        self.buf.push_byte(type_timestamp)
+        push_cstring(self.buf, key)?
+        self.buf.push_i32_le(ts.i)
+        self.buf.push_i32_le(ts.t)
+      }
+      case int64 (n) {
+        self.write_int64(key, n)?
+      }
+      case decimal128 (dec) {
+        self.buf.push_byte(type_decimal128)
+        push_cstring(self.buf, key)?
+        push_u64_le(self.buf, dec.lo)
+        push_u64_le(self.buf, dec.hi)
+      }
+      case min_key {
+        self.buf.push_byte(type_min_key)
+        push_cstring(self.buf, key)?
+      }
+      case max_key {
+        self.buf.push_byte(type_max_key)
+        push_cstring(self.buf, key)?
+      }
+    }
+  }
+
+  pub fn write_document(doc: Document, depth: Int = 0): Void | BsonError {
+    if depth > max_depth {
+      return BsonError { msg: "BSON maximum nesting depth exceeded" }
+    }
+    st = self.begin_doc()
+    for i in 0..doc.keys.size {
+      self.write_value(doc.keys[i], doc.vals[i], depth)?
+    }
+    self.end_doc(st)
+  }
+
+  pub fn to_bytes: Bytes {
+    self.buf.to_bytes()
+  }
+}
+
+pub fn encode(doc: Document): Bytes | BsonError {
+  w = BsonWriter.new(64)
+  w.write_document(doc, 0)?
+  w.to_bytes()
+}
+
+// Zero-copy streaming BSON 1.1 decoder.
+class BsonReader {
+  bs: Bytes
+  pos: Int
+
+  fn initialize(self.bs, self.pos = 0) {
+  }
+
+  fn read_cstring(limit: Int): String | BsonError {
+    start = self.pos
+    if nul = self.bs.find(0, start) {
+      if nul < limit {
+        raw = self.bs.slice(start, nul)
+        self.pos = nul + 1
+        s = String.from_utf8(raw) ?? return BsonError { msg: "invalid UTF-8 in BSON cstring" }
+        return s
+      }
+    }
+    BsonError { msg: "unterminated BSON cstring" }
+  }
+
+  fn read_bson_string(limit: Int): String | BsonError {
+    if self.pos + 4 > limit {
+      return BsonError { msg: "truncated BSON string length" }
+    }
+    slen = self.bs.read_i32_le(self.pos)
+    self.pos += 4
+    if slen < 1 || self.pos + slen > limit {
+      return BsonError { msg: "invalid BSON string length: ${slen}" }
+    }
+    if self.bs[self.pos + slen - 1] != 0 {
+      return BsonError { msg: "BSON string missing NUL terminator" }
+    }
+    raw = self.bs.slice(self.pos, self.pos + slen - 1)
+    self.pos += slen
+    s = String.from_utf8(raw) ?? return BsonError { msg: "invalid UTF-8 in BSON string" }
+    s
+  }
+
+  fn read_value(tag: Int, limit: Int, depth: Int): BsonValue | BsonError {
+    if tag == type_double {
+      if self.pos + 8 > limit {
+        return BsonError { msg: "truncated BSON double" }
+      }
+      v = self.bs.read_f64_le(self.pos)
+      self.pos += 8
+      return BsonValue.double(v)
+    }
+    if tag == type_string {
+      s = self.read_bson_string(limit)?
+      return BsonValue.str(s)
+    }
+    if tag == type_document {
+      d = self.read_document(limit, depth + 1)?
+      return BsonValue.doc(d)
+    }
+    if tag == type_array {
+      d = self.read_document(limit, depth + 1)?
+      return BsonValue.arr(d.vals)
+    }
+    if tag == type_binary {
+      if self.pos + 5 > limit {
+        return BsonError { msg: "truncated BSON binary header" }
+      }
+      blen = self.bs.read_i32_le(self.pos)
+      sub = self.bs[self.pos + 4]
+      self.pos += 5
+      if blen < 0 || self.pos + blen > limit {
+        return BsonError { msg: "invalid BSON binary length: ${blen}" }
+      }
+      if sub == subtype_binary_old {
+        if blen < 4 {
+          return BsonError { msg: "BSON binary subtype 2 shorter than 4 bytes" }
+        }
+        inner_len = self.bs.read_i32_le(self.pos)
+        if inner_len < 0 || inner_len != blen - 4 {
+          return BsonError { msg: "BSON binary subtype 2 inner length mismatch" }
+        }
+        data = self.bs.slice(self.pos + 4, self.pos + blen)
+        self.pos += blen
+        return BsonValue.bin(Binary { subtype: sub, data: data })
+      }
+      data = self.bs.slice(self.pos, self.pos + blen)
+      self.pos += blen
+      return BsonValue.bin(Binary { subtype: sub, data: data })
+    }
+    if tag == type_undefined {
+      return BsonValue.undef
+    }
+    if tag == type_oid {
+      if self.pos + 12 > limit {
+        return BsonError { msg: "truncated BSON ObjectId" }
+      }
+      raw = self.bs.slice(self.pos, self.pos + 12)
+      self.pos += 12
+      return BsonValue.oid(ObjectId { bytes: raw })
+    }
+    if tag == type_bool {
+      if self.pos + 1 > limit {
+        return BsonError { msg: "truncated BSON boolean" }
+      }
+      b = self.bs[self.pos]
+      self.pos += 1
+      if b == 0 {
+        return BsonValue.bool_val(false)
+      }
+      if b == 1 {
+        return BsonValue.bool_val(true)
+      }
+      return BsonError { msg: "invalid BSON boolean byte: ${b}" }
+    }
+    if tag == type_datetime {
+      if self.pos + 8 > limit {
+        return BsonError { msg: "truncated BSON datetime" }
+      }
+      ms = self.bs.read_i64_le(self.pos)
+      self.pos += 8
+      return BsonValue.datetime(DateTime { ms: ms })
+    }
+    if tag == type_null {
+      return BsonValue.null_val
+    }
+    if tag == type_regex {
+      pat = self.read_cstring(limit)?
+      opts = self.read_cstring(limit)?
+      return BsonValue.regex(Regex { pattern: pat, options: opts })
+    }
+    if tag == type_dbpointer {
+      ns = self.read_bson_string(limit)?
+      if self.pos + 12 > limit {
+        return BsonError { msg: "truncated BSON DbPointer ObjectId" }
+      }
+      raw = self.bs.slice(self.pos, self.pos + 12)
+      self.pos += 12
+      return BsonValue.dbpointer(DbPointer { ref_ns: ns, oid: ObjectId { bytes: raw } })
+    }
+    if tag == type_code {
+      c = self.read_bson_string(limit)?
+      return BsonValue.code(Code { code: c })
+    }
+    if tag == type_symbol {
+      s = self.read_bson_string(limit)?
+      return BsonValue.symbol(Symbol { value: s })
+    }
+    if tag == type_code_w_scope {
+      if self.pos + 4 > limit {
+        return BsonError { msg: "truncated BSON code_w_scope length" }
+      }
+      cws_start = self.pos
+      cws_len = self.bs.read_i32_le(self.pos)
+      self.pos += 4
+      if cws_len < 14 || cws_start + cws_len > limit {
+        return BsonError { msg: "invalid BSON code_w_scope length: ${cws_len}" }
+      }
+      cws_end = cws_start + cws_len
+      code_s = self.read_bson_string(cws_end)?
+      scope = self.read_document(cws_end, depth + 1)?
+      if self.pos != cws_end {
+        return BsonError { msg: "BSON code_w_scope length mismatch" }
+      }
+      return BsonValue.code_w_scope(CodeWithScope { code: code_s, scope: scope })
+    }
+    if tag == type_int32 {
+      if self.pos + 4 > limit {
+        return BsonError { msg: "truncated BSON int32" }
+      }
+      n = self.bs.read_i32_le(self.pos)
+      self.pos += 4
+      return BsonValue.int32(n)
+    }
+    if tag == type_timestamp {
+      if self.pos + 8 > limit {
+        return BsonError { msg: "truncated BSON timestamp" }
+      }
+      inc = self.bs.read_u32_le(self.pos)
+      sec = self.bs.read_u32_le(self.pos + 4)
+      self.pos += 8
+      return BsonValue.timestamp(Timestamp { t: sec, i: inc })
+    }
+    if tag == type_int64 {
+      if self.pos + 8 > limit {
+        return BsonError { msg: "truncated BSON int64" }
+      }
+      n = self.bs.read_i64_le(self.pos)
+      self.pos += 8
+      return BsonValue.int64(n)
+    }
+    if tag == type_decimal128 {
+      if self.pos + 16 > limit {
+        return BsonError { msg: "truncated BSON decimal128" }
+      }
+      lo = self.bs.read_u64_le(self.pos)
+      hi = self.bs.read_u64_le(self.pos + 8)
+      self.pos += 16
+      return BsonValue.decimal128(Decimal128 { lo: lo, hi: hi })
+    }
+    if tag == type_min_key {
+      return BsonValue.min_key
+    }
+    if tag == type_max_key {
+      return BsonValue.max_key
+    }
+    BsonError { msg: "unknown BSON element type: ${tag}" }
+  }
+
+  pub fn read_document(limit: Int, depth: Int): Document | BsonError {
+    if depth > max_depth {
+      return BsonError { msg: "BSON maximum nesting depth exceeded" }
+    }
+    if self.pos + 5 > limit {
+      return BsonError { msg: "truncated BSON document header" }
+    }
+    doc_start = self.pos
+    doc_len = self.bs.read_i32_le(self.pos)
+    self.pos += 4
+    if doc_len < 5 || doc_start + doc_len > limit {
+      return BsonError { msg: "invalid BSON document length: ${doc_len}" }
+    }
+    doc_end = doc_start + doc_len
+    if self.bs[doc_end - 1] != 0 {
+      return BsonError { msg: "BSON document missing trailing NUL byte" }
+    }
+    doc = Document.new()
+    elem_limit = doc_end - 1
+    while self.pos < elem_limit {
+      tag = self.bs[self.pos]
+      self.pos += 1
+      if tag == 0 {
+        return BsonError { msg: "unexpected NUL element tag before end of BSON document" }
+      }
+      key = self.read_cstring(elem_limit)?
+      val = self.read_value(tag, elem_limit, depth)?
+      _ = doc.push(key, val)
+    }
+    if self.pos != elem_limit {
+      return BsonError { msg: "BSON element overran document boundary" }
+    }
+    self.pos = doc_end
+    doc
+  }
+}
+
+pub fn decode(bs: Bytes): Document | BsonError {
+  if bs.size < 5 {
+    return BsonError { msg: "BSON buffer too short (${bs.size} bytes)" }
+  }
+  r = BsonReader.new(bs, 0)
+  doc = r.read_document(bs.size, 0)?
+  if r.pos != bs.size {
+    return BsonError { msg: "trailing bytes after BSON document (${bs.size - r.pos} extra)" }
+  }
+  doc
+}
+
+// Zero-copy in-place BSON document cursor (analogous to C `bson_iter_t` and
+// Crystal `BSON.view`). Walks raw BSON `Bytes` without allocating a `Document`
+// or `BsonValue` tree, with full BSON 1.1 element validation and bounds checks.
+pub class BsonIter {
+  pub bs: Bytes
+  pub pos: Int
+  pub elem_limit: Int
+  pub depth: Int
+  pub tag: Int = 0
+  pub key_start: Int = 0
+  pub key_end: Int = 0
+  pub val_pos: Int = 0
+  pub val_end: Int = 0
+
+  fn initialize(self.bs, self.pos, self.elem_limit, self.depth = 0) {
+  }
+
+  pub fn self.open(bs: Bytes, offset: Int = 0, depth: Int = 0): BsonIter | BsonError {
+    if depth > max_depth {
+      return BsonError { msg: "BSON maximum nesting depth exceeded" }
+    }
+    if offset < 0 || offset > bs.size || bs.size - offset < 5 {
+      return BsonError { msg: "BSON buffer too short" }
+    }
+    doc_len = bs.read_i32_le(offset)
+    if doc_len < 5 || doc_len > bs.size - offset {
+      return BsonError { msg: "invalid BSON document length: ${doc_len}" }
+    }
+    doc_end = offset + doc_len
+    if bs[doc_end - 1] != 0 {
+      return BsonError { msg: "BSON document missing trailing NUL byte" }
+    }
+    BsonIter.new(bs, offset + 4, doc_end - 1, depth)
+  }
+
+  pub fn next: Bool | BsonError {
+    if self.pos >= self.elem_limit {
+      return false
+    }
+    cur = self.pos
+    t = self.bs[cur]
+    if t == 0 {
+      return BsonError { msg: "unexpected NUL element tag" }
+    }
+    kstart = cur + 1
+    nul = self.bs.find(0, kstart) ?? return BsonError { msg: "unterminated BSON cstring" }
+    if nul >= self.elem_limit {
+      return BsonError { msg: "unterminated BSON cstring" }
+    }
+    vpos = nul + 1
+    vend = vpos
+    if t == type_double || t == type_datetime || t == type_timestamp || t == type_int64 {
+      vend = vpos + 8
+    } else if t == type_int32 {
+      vend = vpos + 4
+    } else if t == type_bool {
+      if vpos + 1 > self.elem_limit {
+        return BsonError { msg: "truncated BSON boolean" }
+      }
+      bv = self.bs[vpos]
+      if bv != 0 && bv != 1 {
+        return BsonError { msg: "invalid BSON boolean byte: ${bv}" }
+      }
+      vend = vpos + 1
+    } else if t == type_oid {
+      vend = vpos + 12
+    } else if t == type_decimal128 {
+      vend = vpos + 16
+    } else if t == type_null || t == type_undefined || t == type_min_key || t == type_max_key {
+      vend = vpos
+    } else if t == type_string || t == type_code || t == type_symbol {
+      if self.elem_limit - vpos < 4 {
+        return BsonError { msg: "truncated BSON string" }
+      }
+      slen = self.bs.read_i32_le(vpos)
+      if slen < 1 || slen > self.elem_limit - vpos - 4 {
+        return BsonError { msg: "invalid BSON string length" }
+      }
+      vend = vpos + 4 + slen
+      if self.bs[vend - 1] != 0 {
+        return BsonError { msg: "BSON string missing NUL terminator" }
+      }
+    } else if t == type_document || t == type_array || t == type_code_w_scope {
+      if self.elem_limit - vpos < 4 {
+        return BsonError { msg: "truncated BSON nested doc" }
+      }
+      dlen = self.bs.read_i32_le(vpos)
+      min_len = if t == type_code_w_scope { 14 } else { 5 }
+      if dlen < min_len || dlen > self.elem_limit - vpos {
+        return BsonError { msg: "invalid BSON nested doc length" }
+      }
+      vend = vpos + dlen
+    } else if t == type_binary {
+      if self.elem_limit - vpos < 5 {
+        return BsonError { msg: "truncated BSON binary" }
+      }
+      blen = self.bs.read_i32_le(vpos)
+      sub = self.bs[vpos + 4]
+      if blen < 0 || blen > self.elem_limit - vpos - 5 {
+        return BsonError { msg: "invalid BSON binary length" }
+      }
+      if sub == subtype_binary_old {
+        if blen < 4 {
+          return BsonError { msg: "BSON binary subtype 2 shorter than 4 bytes" }
+        }
+        inner_len = self.bs.read_i32_le(vpos + 5)
+        if inner_len < 0 || inner_len != blen - 4 {
+          return BsonError { msg: "BSON binary subtype 2 inner length mismatch" }
+        }
+      }
+      vend = vpos + 5 + blen
+    } else if t == type_regex {
+      n1 = self.bs.find(0, vpos) ?? return BsonError { msg: "unterminated BSON regex pattern" }
+      if n1 >= self.elem_limit {
+        return BsonError { msg: "unterminated BSON regex pattern" }
+      }
+      n2 = self.bs.find(0, n1 + 1) ?? return BsonError { msg: "unterminated BSON regex options" }
+      if n2 >= self.elem_limit {
+        return BsonError { msg: "unterminated BSON regex options" }
+      }
+      vend = n2 + 1
+    } else if t == type_dbpointer {
+      if self.elem_limit - vpos < 4 {
+        return BsonError { msg: "truncated BSON dbpointer" }
+      }
+      slen = self.bs.read_i32_le(vpos)
+      if slen < 1 || slen > self.elem_limit - vpos - 16 {
+        return BsonError { msg: "invalid BSON dbpointer length" }
+      }
+      if self.bs[vpos + 4 + slen - 1] != 0 {
+        return BsonError { msg: "BSON dbpointer missing NUL terminator" }
+      }
+      vend = vpos + 4 + slen + 12
+    } else {
+      return BsonError { msg: "unknown BSON element type: ${t}" }
+    }
+    if vend > self.elem_limit {
+      return BsonError { msg: "BSON element overran document boundary" }
+    }
+    self.tag = t
+    self.key_start = kstart
+    self.key_end = nul
+    self.val_pos = vpos
+    self.val_end = vend
+    self.pos = vend
+    true
+  }
+
+  pub fn key: String | BsonError {
+    if self.tag == 0 {
+      return BsonError { msg: "BsonIter not positioned on an element" }
+    }
+    raw = self.bs.slice(self.key_start, self.key_end)
+    s = String.from_utf8(raw) ?? return BsonError { msg: "invalid UTF-8 in BSON key" }
+    s
+  }
+
+  pub fn read_i32: Int | BsonError {
+    if self.tag != type_int32 || self.val_end - self.val_pos != 4 {
+      return BsonError { msg: "BsonIter element is not int32" }
+    }
+    self.bs.read_i32_le(self.val_pos)
+  }
+
+  pub fn read_i64: Int | BsonError {
+    if (self.tag != type_int64 && self.tag != type_datetime) || self.val_end - self.val_pos != 8 {
+      return BsonError { msg: "BsonIter element is not int64/datetime" }
+    }
+    self.bs.read_i64_le(self.val_pos)
+  }
+
+  pub fn read_f64: Float64 | BsonError {
+    if self.tag != type_double || self.val_end - self.val_pos != 8 {
+      return BsonError { msg: "BsonIter element is not double" }
+    }
+    self.bs.read_f64_le(self.val_pos)
+  }
+
+  pub fn read_bool: Bool | BsonError {
+    if self.tag != type_bool || self.val_end - self.val_pos != 1 {
+      return BsonError { msg: "BsonIter element is not bool" }
+    }
+    self.bs[self.val_pos] == 1
+  }
+
+  pub fn read_str: String | BsonError {
+    if (self.tag != type_string && self.tag != type_code && self.tag != type_symbol) || self.val_end - self.val_pos < 5 {
+      return BsonError { msg: "BsonIter element is not string" }
+    }
+    slen = self.bs.read_i32_le(self.val_pos)
+    raw = self.bs.slice(self.val_pos + 4, self.val_pos + 4 + slen - 1)
+    s = String.from_utf8(raw) ?? return BsonError { msg: "invalid UTF-8 in BSON string" }
+    s
+  }
+
+  pub fn read_oid: ObjectId | BsonError {
+    if self.tag != type_oid || self.val_end - self.val_pos != 12 {
+      return BsonError { msg: "BsonIter element is not ObjectId" }
+    }
+    ObjectId { bytes: self.bs.slice(self.val_pos, self.val_pos + 12) }
+  }
+
+  pub fn sub_iter: BsonIter | BsonError {
+    if self.tag != type_document && self.tag != type_array {
+      return BsonError { msg: "BsonIter element is not a nested document or array" }
+    }
+    sub = BsonIter.open(self.bs, self.val_pos, self.depth + 1)?
+    if sub.elem_limit + 1 != self.val_end {
+      return BsonError { msg: "BsonIter nested document length mismatch" }
+    }
+    sub
+  }
+}

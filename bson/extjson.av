@@ -1,0 +1,920 @@
+// Complete MongoDB Extended JSON v2 (Canonical and Relaxed) serializer and
+// order-preserving parser for pure-Avant BSON 1.1.
+
+import bson.codec { sort_regex_options }
+import bson.decimal128 { format_decimal128, parse_decimal128 }
+import bson.types {
+  Binary,
+  BsonError,
+  BsonValue,
+  Code,
+  CodeWithScope,
+  DateTime,
+  DbPointer,
+  Document,
+  ObjectId,
+  Regex,
+  subtype_uuid,
+  Symbol,
+  Timestamp
+}
+import std.base64
+import std.hex
+import std.time
+
+const relaxed_date_max_ms = 253402300799999 // 9999-12-31T23:59:59.999Z
+const int32_min = -2147483648
+const int32_max = 2147483647
+const uint32_max = 4294967295
+const neg_zero_bits = 9223372036854775808u64
+
+// ---- Serializer ----
+
+fn write_hex_byte_lower(buf: Buf, b: Int) {
+  hex_chars = "0123456789abcdef".bytes
+  buf.push_byte(hex_chars[(b >> 4) & 15])
+  buf.push_byte(hex_chars[b & 15])
+}
+
+fn write_json_string(buf: Buf, s: String) {
+  buf.push_byte(34) // '"'
+  bs = s.bytes
+  i = 0
+  while i < bs.size {
+    b = bs[i]
+    if b == 34 {
+      buf.push_str("\\\"")
+    } else if b == 92 {
+      buf.push_str("\\\\")
+    } else if b == 8 {
+      buf.push_str("\\b")
+    } else if b == 12 {
+      buf.push_str("\\f")
+    } else if b == 10 {
+      buf.push_str("\\n")
+    } else if b == 13 {
+      buf.push_str("\\r")
+    } else if b == 9 {
+      buf.push_str("\\t")
+    } else if b < 32 {
+      buf.push_str("\\u00")
+      write_hex_byte_lower(buf, b)
+    } else {
+      buf.push_byte(b)
+    }
+    i += 1
+  }
+  buf.push_byte(34) // '"'
+}
+
+fn format_double_str(f: Float64): String {
+  if f != f {
+    return "NaN"
+  }
+  if !f.is_finite() {
+    return if f < 0.0 { "-Infinity" } else { "Infinity" }
+  }
+  if f == 0.0 {
+    return if f.to_bits() == neg_zero_bits { "-0.0" } else { "0.0" }
+  }
+  s = "${f}"
+  if !s.contains(".") && !s.contains("e") && !s.contains("E") {
+    return "${s}.0"
+  }
+  s
+}
+
+fn format_relaxed_iso(ms: Int): String {
+  iso = time.from_unix_ms(ms).iso()
+  // Extended JSON v2 Relaxed Mode: omit fractional seconds when ms % 1000 == 0,
+  // and always emit exact 3-digit milliseconds (e.g. .500Z) when ms % 1000 != 0.
+  rem = ms % 1000
+  if rem == 0 {
+    return iso
+  }
+  if dot = iso.find(".") {
+    frac_len = iso.size - 1 - (dot + 1)
+    if frac_len < 3 && iso.ends_with("Z") {
+      buf = Buf.new(iso.size + 3)
+      buf.push_str(iso[0..(iso.size - 1)])
+      for _z in frac_len..3 {
+        buf.push_byte(48) // '0'
+      }
+      buf.push_byte(90) // 'Z'
+      return buf.to_s()
+    }
+  }
+  iso
+}
+
+fn write_extjson_val(buf: Buf, v: BsonValue, relaxed: Bool, depth: Int = 0) {
+  if depth > 128 {
+    buf.push_str("null")
+    return
+  }
+  switch v {
+    case double (f) {
+      if relaxed && f.is_finite() {
+        buf.push_str(format_double_str(f))
+      } else {
+        buf.push_str("{\"$numberDouble\":\"")
+        buf.push_str(format_double_str(f))
+        buf.push_str("\"}")
+      }
+    }
+    case str (s) {
+      write_json_string(buf, s)
+    }
+    case doc (d) {
+      write_extjson_doc(buf, d, relaxed, depth + 1)
+    }
+    case arr (items) {
+      buf.push_byte(91) // '['
+      for i, item in items {
+        if i > 0 {
+          buf.push_byte(44) // ','
+        }
+        write_extjson_val(buf, item, relaxed, depth + 1)
+      }
+      buf.push_byte(93) // ']'
+    }
+    case bin (b) {
+      buf.push_str("{\"$binary\":{\"base64\":\"")
+      buf.push_str(b.data.to_base64())
+      buf.push_str("\",\"subType\":\"")
+      write_hex_byte_lower(buf, b.subtype)
+      buf.push_str("\"}}")
+    }
+    case undef {
+      buf.push_str("{\"$undefined\":true}")
+    }
+    case oid (o) {
+      buf.push_str("{\"$oid\":\"")
+      buf.push_str(o.to_hex())
+      buf.push_str("\"}")
+    }
+    case bool_val (b) {
+      buf.push_str(if b { "true" } else { "false" })
+    }
+    case datetime (dt) {
+      if relaxed && dt.ms >= 0 && dt.ms <= relaxed_date_max_ms {
+        buf.push_str("{\"$date\":\"")
+        buf.push_str(format_relaxed_iso(dt.ms))
+        buf.push_str("\"}")
+      } else {
+        buf.push_str("{\"$date\":{\"$numberLong\":\"")
+        buf.push_int(dt.ms)
+        buf.push_str("\"}}")
+      }
+    }
+    case null_val {
+      buf.push_str("null")
+    }
+    case regex (re) {
+      buf.push_str("{\"$regularExpression\":{\"pattern\":")
+      write_json_string(buf, re.pattern)
+      buf.push_str(",\"options\":")
+      write_json_string(buf, sort_regex_options(re.options))
+      buf.push_str("}}")
+    }
+    case dbpointer (dbp) {
+      buf.push_str("{\"$dbPointer\":{\"$ref\":")
+      write_json_string(buf, dbp.ref_ns)
+      buf.push_str(",\"$id\":{\"$oid\":\"")
+      buf.push_str(dbp.oid.to_hex())
+      buf.push_str("\"}}}")
+    }
+    case code (c) {
+      buf.push_str("{\"$code\":")
+      write_json_string(buf, c.code)
+      buf.push_byte(125) // '}'
+    }
+    case symbol (sym) {
+      buf.push_str("{\"$symbol\":")
+      write_json_string(buf, sym.value)
+      buf.push_byte(125) // '}'
+    }
+    case code_w_scope (cws) {
+      buf.push_str("{\"$code\":")
+      write_json_string(buf, cws.code)
+      buf.push_str(",\"$scope\":")
+      write_extjson_doc(buf, cws.scope, relaxed, depth + 1)
+      buf.push_byte(125) // '}'
+    }
+    case int32 (n) {
+      if relaxed {
+        buf.push_int(n)
+      } else {
+        buf.push_str("{\"$numberInt\":\"")
+        buf.push_int(n)
+        buf.push_str("\"}")
+      }
+    }
+    case timestamp (ts) {
+      buf.push_str("{\"$timestamp\":{\"t\":")
+      buf.push_int(ts.t)
+      buf.push_str(",\"i\":")
+      buf.push_int(ts.i)
+      buf.push_str("}}")
+    }
+    case int64 (n) {
+      if relaxed {
+        buf.push_int(n)
+      } else {
+        buf.push_str("{\"$numberLong\":\"")
+        buf.push_int(n)
+        buf.push_str("\"}")
+      }
+    }
+    case decimal128 (dec) {
+      buf.push_str("{\"$numberDecimal\":\"")
+      buf.push_str(format_decimal128(dec))
+      buf.push_str("\"}")
+    }
+    case min_key {
+      buf.push_str("{\"$minKey\":1}")
+    }
+    case max_key {
+      buf.push_str("{\"$maxKey\":1}")
+    }
+  }
+}
+
+fn write_extjson_doc(buf: Buf, doc: Document, relaxed: Bool, depth: Int = 0) {
+  if depth > 128 {
+    buf.push_str("{}")
+    return
+  }
+  buf.push_byte(123) // '{'
+  for i in 0..doc.keys.size {
+    if i > 0 {
+      buf.push_byte(44) // ','
+    }
+    write_json_string(buf, doc.keys[i])
+    buf.push_byte(58) // ':'
+    write_extjson_val(buf, doc.vals[i], relaxed, depth)
+  }
+  buf.push_byte(125) // '}'
+}
+
+pub fn to_extjson(doc: Document, relaxed: Bool = false): String {
+  buf = Buf.new(128)
+  write_extjson_doc(buf, doc, relaxed, 0)
+  buf.to_s()
+}
+
+// ---- Order-preserving Extended JSON v2 Parser ----
+
+enum JVal {
+  jnull
+  jbool(Bool)
+  jint(Int)
+  jfloat(Float64)
+  jstr(String)
+  jarr(Array(JVal))
+  jobj(Array(String), Array(JVal))
+}
+
+fn hex_digit(b: Int): Int {
+  if b >= 48 && b <= 57 { return b - 48 }
+  if b >= 97 && b <= 102 { return b - 87 }
+  if b >= 65 && b <= 70 { return b - 55 }
+  -1
+}
+
+fn push_utf8_cp(buf: Buf, cp: Int) {
+  if cp < 128 {
+    buf.push_byte(cp)
+  } else if cp < 2048 {
+    buf.push_byte(192 | (cp >> 6))
+    buf.push_byte(128 | (cp & 63))
+  } else if cp < 65536 {
+    buf.push_byte(224 | (cp >> 12))
+    buf.push_byte(128 | ((cp >> 6) & 63))
+    buf.push_byte(128 | (cp & 63))
+  } else {
+    buf.push_byte(240 | (cp >> 18))
+    buf.push_byte(128 | ((cp >> 12) & 63))
+    buf.push_byte(128 | ((cp >> 6) & 63))
+    buf.push_byte(128 | (cp & 63))
+  }
+}
+
+class JsonParser {
+  bs: Bytes
+  pos: Int
+
+  fn initialize(raw: String) {
+    self.bs = raw.bytes
+    self.pos = 0
+  }
+
+  fn skip_ws {
+    while self.pos < self.bs.size {
+      b = self.bs[self.pos]
+      if b == 32 || b == 9 || b == 10 || b == 13 {
+        self.pos += 1
+      } else {
+        break
+      }
+    }
+  }
+
+  fn parse_hex4: Int | BsonError {
+    if self.pos + 4 > self.bs.size {
+      return BsonError { msg: "truncated \\u escape" }
+    }
+    v = 0
+    for _i in 0..4 {
+      d = hex_digit(self.bs[self.pos])
+      if d < 0 {
+        return BsonError { msg: "invalid hex digit in \\u escape" }
+      }
+      v = (v << 4) | d
+      self.pos += 1
+    }
+    v
+  }
+
+  fn parse_string: String | BsonError {
+    if self.pos >= self.bs.size || self.bs[self.pos] != 34 {
+      return BsonError { msg: "expected JSON string" }
+    }
+    self.pos += 1
+    buf = Buf.new(32)
+    while self.pos < self.bs.size {
+      b = self.bs[self.pos]
+      if b == 34 {
+        self.pos += 1
+        s = buf.to_s()
+        if !s.is_utf8() {
+          return BsonError { msg: "invalid UTF-8 in JSON string" }
+        }
+        return s
+      }
+      if b < 32 {
+        return BsonError { msg: "unescaped control character in JSON string" }
+      }
+      if b == 92 {
+        self.pos += 1
+        if self.pos >= self.bs.size {
+          return BsonError { msg: "unterminated JSON escape" }
+        }
+        esc = self.bs[self.pos]
+        self.pos += 1
+        if esc == 34 { buf.push_byte(34) }
+        else if esc == 92 { buf.push_byte(92) }
+        else if esc == 47 { buf.push_byte(47) }
+        else if esc == 98 { buf.push_byte(8) }
+        else if esc == 102 { buf.push_byte(12) }
+        else if esc == 110 { buf.push_byte(10) }
+        else if esc == 114 { buf.push_byte(13) }
+        else if esc == 116 { buf.push_byte(9) }
+        else if esc == 117 {
+          cp = self.parse_hex4()?
+          if cp >= 55296 && cp <= 56319 {
+            // High surrogate: must be followed by \uXXXX low surrogate
+            if self.pos + 2 <= self.bs.size && self.bs[self.pos] == 92 && self.bs[self.pos + 1] == 117 {
+              self.pos += 2
+              low = self.parse_hex4()?
+              if low < 56320 || low > 57343 {
+                return BsonError { msg: "invalid UTF-16 low surrogate" }
+              }
+              full = 65536 + ((cp - 55296) << 10) + (low - 56320)
+              push_utf8_cp(buf, full)
+            } else {
+              return BsonError { msg: "unpaired UTF-16 high surrogate" }
+            }
+          } else if cp >= 56320 && cp <= 57343 {
+            return BsonError { msg: "unpaired UTF-16 low surrogate" }
+          } else {
+            push_utf8_cp(buf, cp)
+          }
+        } else {
+          return BsonError { msg: "invalid JSON escape" }
+        }
+      } else {
+        buf.push_byte(b)
+        self.pos += 1
+      }
+    }
+    BsonError { msg: "unterminated JSON string" }
+  }
+
+  fn parse_number: JVal | BsonError {
+    start = self.pos
+    if self.pos < self.bs.size && self.bs[self.pos] == 45 {
+      self.pos += 1
+    }
+    if self.pos >= self.bs.size {
+      return BsonError { msg: "invalid JSON number" }
+    }
+    if self.bs[self.pos] == 48 {
+      self.pos += 1
+    } else if self.bs[self.pos] >= 49 && self.bs[self.pos] <= 57 {
+      while self.pos < self.bs.size && self.bs[self.pos] >= 48 && self.bs[self.pos] <= 57 {
+        self.pos += 1
+      }
+    } else {
+      return BsonError { msg: "invalid JSON number" }
+    }
+    is_float = false
+    if self.pos < self.bs.size && self.bs[self.pos] == 46 {
+      is_float = true
+      self.pos += 1
+      if self.pos >= self.bs.size || self.bs[self.pos] < 48 || self.bs[self.pos] > 57 {
+        return BsonError { msg: "invalid fractional JSON number" }
+      }
+      while self.pos < self.bs.size && self.bs[self.pos] >= 48 && self.bs[self.pos] <= 57 {
+        self.pos += 1
+      }
+    }
+    if self.pos < self.bs.size && (self.bs[self.pos] == 101 || self.bs[self.pos] == 69) {
+      is_float = true
+      self.pos += 1
+      if self.pos < self.bs.size && (self.bs[self.pos] == 43 || self.bs[self.pos] == 45) {
+        self.pos += 1
+      }
+      if self.pos >= self.bs.size || self.bs[self.pos] < 48 || self.bs[self.pos] > 57 {
+        return BsonError { msg: "invalid JSON exponent" }
+      }
+      while self.pos < self.bs.size && self.bs[self.pos] >= 48 && self.bs[self.pos] <= 57 {
+        self.pos += 1
+      }
+    }
+    tok = self.bs.slice(start, self.pos).to_s()
+    if !is_float {
+      if n = tok.to_i() {
+        return JVal.jint(n)
+      }
+    }
+    if f = tok.to_f() {
+      return JVal.jfloat(f)
+    }
+    BsonError { msg: "invalid JSON number: ${tok}" }
+  }
+
+  fn parse_value(depth: Int): JVal | BsonError {
+    if depth > 128 {
+      return BsonError { msg: "JSON nesting depth exceeded" }
+    }
+    self.skip_ws()
+    if self.pos >= self.bs.size {
+      return BsonError { msg: "unexpected end of JSON" }
+    }
+    b = self.bs[self.pos]
+    if b == 34 {
+      s = self.parse_string()?
+      return JVal.jstr(s)
+    }
+    if b == 123 {
+      return self.parse_object(depth)
+    }
+    if b == 91 {
+      self.pos += 1
+      items: Array(JVal) = []
+      self.skip_ws()
+      if self.pos < self.bs.size && self.bs[self.pos] == 93 {
+        self.pos += 1
+        return JVal.jarr(items)
+      }
+      while true {
+        items.push(self.parse_value(depth + 1)?)
+        self.skip_ws()
+        if self.pos >= self.bs.size {
+          return BsonError { msg: "unterminated JSON array" }
+        }
+        if self.bs[self.pos] == 44 {
+          self.pos += 1
+          continue
+        }
+        if self.bs[self.pos] == 93 {
+          self.pos += 1
+          return JVal.jarr(items)
+        }
+        return BsonError { msg: "expected ',' or ']' in JSON array" }
+      }
+    }
+    if b == 116 && self.pos + 4 <= self.bs.size && self.bs.slice(self.pos, self.pos + 4).to_s() == "true" {
+      self.pos += 4
+      return JVal.jbool(true)
+    }
+    if b == 102 && self.pos + 5 <= self.bs.size && self.bs.slice(self.pos, self.pos + 5).to_s() == "false" {
+      self.pos += 5
+      return JVal.jbool(false)
+    }
+    if b == 110 && self.pos + 4 <= self.bs.size && self.bs.slice(self.pos, self.pos + 4).to_s() == "null" {
+      self.pos += 4
+      return JVal.jnull
+    }
+    if b == 45 || (b >= 48 && b <= 57) {
+      return self.parse_number()
+    }
+    BsonError { msg: "unexpected JSON character" }
+  }
+
+  fn parse_object(depth: Int): JVal | BsonError {
+    if self.pos >= self.bs.size || self.bs[self.pos] != 123 {
+      return BsonError { msg: "expected JSON object" }
+    }
+    self.pos += 1
+    ks: Array(String) = []
+    vs: Array(JVal) = []
+    self.skip_ws()
+    if self.pos < self.bs.size && self.bs[self.pos] == 125 {
+      self.pos += 1
+      return JVal.jobj(ks, vs)
+    }
+    while true {
+      self.skip_ws()
+      k = self.parse_string()?
+      self.skip_ws()
+      if self.pos >= self.bs.size || self.bs[self.pos] != 58 {
+        return BsonError { msg: "expected ':' after JSON object key" }
+      }
+      self.pos += 1
+      v = self.parse_value(depth + 1)?
+      ks.push(k)
+      vs.push(v)
+      self.skip_ws()
+      if self.pos >= self.bs.size {
+        return BsonError { msg: "unterminated JSON object" }
+      }
+      if self.bs[self.pos] == 44 {
+        self.pos += 1
+        continue
+      }
+      if self.bs[self.pos] == 125 {
+        self.pos += 1
+        return JVal.jobj(ks, vs)
+      }
+      return BsonError { msg: "expected ',' or '}' in JSON object" }
+    }
+  }
+}
+
+fn str_has_nul(s: String): Bool {
+  bs = s.bytes
+  for i in 0..bs.size {
+    if bs[i] == 0 {
+      return true
+    }
+  }
+  false
+}
+
+fn is_reserved_ej_key(k: String): Bool {
+  k == "$oid" || k == "$numberInt" || k == "$numberLong" || k == "$numberDouble" || k == "$numberDecimal" || k == "$date" || k == "$timestamp" || k == "$regularExpression" || k == "$dbPointer" || k == "$symbol" || k == "$undefined" || k == "$minKey" || k == "$maxKey" || k == "$uuid" || k == "$code" || k == "$binary" || k == "$scope"
+}
+
+fn normalize_iso_tz(iso: String): String {
+  // Normalize colon-less timezone offsets (+HHMM / -HHMM) to +HH:MM / -HH:MM for Time.parse_iso.
+  if iso.size >= 5 {
+    bs = iso.bytes
+    sign_idx = iso.size - 5
+    s = bs[sign_idx]
+    if (s == 43 || s == 45) && bs[sign_idx + 1] >= 48 && bs[sign_idx + 1] <= 57 && bs[sign_idx + 2] >= 48 && bs[sign_idx + 2] <= 57 && bs[sign_idx + 3] >= 48 && bs[sign_idx + 3] <= 57 && bs[sign_idx + 4] >= 48 && bs[sign_idx + 4] <= 57 {
+      return "${iso[0..(sign_idx + 3)]}:${iso[(sign_idx + 3)..iso.size]}"
+    }
+  }
+  iso
+}
+fn jval_str(v: JVal): String? {
+  switch v {
+    case jstr (s) { s }
+    else { nil }
+  }
+}
+
+fn jval_int(v: JVal): Int? {
+  switch v {
+    case jint (n) { n }
+    else { nil }
+  }
+}
+
+fn jval_bool(v: JVal): Bool? {
+  switch v {
+    case jbool (b) { b }
+    else { nil }
+  }
+}
+
+fn obj_find(ks: Array(String), vs: Array(JVal), key: String): JVal? {
+  for i in 0..ks.size {
+    if ks[i] == key {
+      return vs[i]
+    }
+  }
+  nil
+}
+
+fn parse_hex_subtype(s: String): Int | BsonError {
+  if s.size == 0 || s.size > 2 {
+    return BsonError { msg: "invalid $binary subType: ${s}" }
+  }
+  bs = s.bytes
+  v = 0
+  for i in 0..bs.size {
+    d = hex_digit(bs[i])
+    if d < 0 {
+      return BsonError { msg: "invalid hex in $binary subType: ${s}" }
+    }
+    v = (v << 4) | d
+  }
+  v
+}
+
+fn parse_uuid_str(s: String): Bytes | BsonError {
+  // RFC 4122 UUID: 8-4-4-4-12 hex characters (36 chars total).
+  if s.size != 36 {
+    return BsonError { msg: "invalid $uuid length: ${s}" }
+  }
+  bs = s.bytes
+  if bs[8] != 45 || bs[13] != 45 || bs[18] != 45 || bs[23] != 45 {
+    return BsonError { msg: "invalid $uuid hyphens: ${s}" }
+  }
+  hbuf = Buf.new(32)
+  for i in 0..36 {
+    if i == 8 || i == 13 || i == 18 || i == 23 {
+      continue
+    }
+    hbuf.push_byte(bs[i])
+  }
+  out = hex.decode(hbuf.to_s()) else _ {
+    return BsonError { msg: "invalid $uuid hex: ${s}" }
+  }
+  out
+}
+
+fn parse_double_str(s: String): Float64 | BsonError {
+  if s == "NaN" {
+    return 0.0 / 0.0
+  }
+  if s == "Infinity" || s == "+Infinity" {
+    return 1.0 / 0.0
+  }
+  if s == "-Infinity" {
+    return -1.0 / 0.0
+  }
+  if f = s.to_f() {
+    return f
+  }
+  BsonError { msg: "invalid $numberDouble: ${s}" }
+}
+
+fn jval_to_bson(v: JVal): BsonValue | BsonError {
+  switch v {
+    case jnull { BsonValue.null_val }
+    case jbool (b) { BsonValue.bool_val(b) }
+    case jint (n) {
+      if n >= int32_min && n <= int32_max {
+        BsonValue.int32(n)
+      } else {
+        BsonValue.int64(n)
+      }
+    }
+    case jfloat (f) { BsonValue.double(f) }
+    case jstr (s) { BsonValue.str(s) }
+    case jarr (items) {
+      out: Array(BsonValue) = []
+      for item in items {
+        out.push(jval_to_bson(item)?)
+      }
+      BsonValue.arr(out)
+    }
+    case jobj (ks, vs) {
+      jobj_to_bson(ks, vs)
+    }
+  }
+}
+
+fn jobj_to_bson(ks: Array(String), vs: Array(JVal)): BsonValue | BsonError {
+  if ks.size == 1 {
+    k0 = ks[0]
+    v0 = vs[0]
+    if k0 == "$oid" {
+      s = jval_str(v0) ?? return BsonError { msg: "$oid must be a string" }
+      o = ObjectId.parse(s)?
+      return BsonValue.oid(o)
+    }
+    if k0 == "$numberInt" {
+      s = jval_str(v0) ?? return BsonError { msg: "$numberInt must be a string" }
+      n = s.to_i() ?? return BsonError { msg: "invalid $numberInt: ${s}" }
+      if n < int32_min || n > int32_max {
+        return BsonError { msg: "$numberInt out of int32 range: ${s}" }
+      }
+      return BsonValue.int32(n)
+    }
+    if k0 == "$numberLong" {
+      s = jval_str(v0) ?? return BsonError { msg: "$numberLong must be a string" }
+      n = s.to_i() ?? return BsonError { msg: "invalid $numberLong: ${s}" }
+      return BsonValue.int64(n)
+    }
+    if k0 == "$numberDouble" {
+      s = jval_str(v0) ?? return BsonError { msg: "$numberDouble must be a string" }
+      f = parse_double_str(s)?
+      return BsonValue.double(f)
+    }
+    if k0 == "$numberDecimal" {
+      s = jval_str(v0) ?? return BsonError { msg: "$numberDecimal must be a string" }
+      dec = parse_decimal128(s)?
+      return BsonValue.decimal128(dec)
+    }
+    if k0 == "$binary" {
+      switch v0 {
+        case jobj (bks, bvs) {
+          if bks.size != 2 {
+            return BsonError { msg: "$binary object must have base64 and subType" }
+          }
+          b64_v = obj_find(bks, bvs, "base64") ?? return BsonError { msg: "$binary missing base64" }
+          st_v = obj_find(bks, bvs, "subType") ?? return BsonError { msg: "$binary missing subType" }
+          b64 = jval_str(b64_v) ?? return BsonError { msg: "$binary base64 must be string" }
+          st_s = jval_str(st_v) ?? return BsonError { msg: "$binary subType must be string" }
+          sub = parse_hex_subtype(st_s)?
+          data = b64.bytes.from_base64() else _ {
+            return BsonError { msg: "invalid base64 in $binary" }
+          }
+          return BsonValue.bin(Binary { subtype: sub, data: data })
+        }
+        else { return BsonError { msg: "$binary must be an object" } }
+      }
+    }
+    if k0 == "$uuid" {
+      s = jval_str(v0) ?? return BsonError { msg: "$uuid must be a string" }
+      data = parse_uuid_str(s)?
+      return BsonValue.bin(Binary { subtype: subtype_uuid, data: data })
+    }
+    if k0 == "$date" {
+      switch v0 {
+        case jstr (iso) {
+          tm = time.Time.parse_iso(normalize_iso_tz(iso)) ?? return BsonError { msg: "invalid ISO-8601 $date: ${iso}" }
+          return BsonValue.datetime(DateTime { ms: tm.unix_ms() })
+        }
+        case jobj (dks, dvs) {
+          if dks.size == 1 && dks[0] == "$numberLong" {
+            s = jval_str(dvs[0]) ?? return BsonError { msg: "$date.$numberLong must be a string" }
+            ms = s.to_i() ?? return BsonError { msg: "invalid $date.$numberLong: ${s}" }
+            return BsonValue.datetime(DateTime { ms: ms })
+          }
+          return BsonError { msg: "invalid $date object" }
+        }
+        else { return BsonError { msg: "invalid $date value" } }
+      }
+    }
+    if k0 == "$timestamp" {
+      switch v0 {
+        case jobj (tks, tvs) {
+          if tks.size != 2 {
+            return BsonError { msg: "$timestamp must have t and i" }
+          }
+          tv = obj_find(tks, tvs, "t") ?? return BsonError { msg: "$timestamp missing t" }
+          iv = obj_find(tks, tvs, "i") ?? return BsonError { msg: "$timestamp missing i" }
+          t_val = jval_int(tv) ?? return BsonError { msg: "$timestamp t must be int" }
+          i_val = jval_int(iv) ?? return BsonError { msg: "$timestamp i must be int" }
+          if t_val < 0 || t_val > uint32_max || i_val < 0 || i_val > uint32_max {
+            return BsonError { msg: "$timestamp t/i out of uint32 range" }
+          }
+          return BsonValue.timestamp(Timestamp { t: t_val, i: i_val })
+        }
+        else { return BsonError { msg: "$timestamp must be an object" } }
+      }
+    }
+    if k0 == "$regularExpression" {
+      switch v0 {
+        case jobj (rks, rvs) {
+          if rks.size != 2 {
+            return BsonError { msg: "$regularExpression must have pattern and options" }
+          }
+          pv = obj_find(rks, rvs, "pattern") ?? return BsonError { msg: "$regularExpression missing pattern" }
+          ov = obj_find(rks, rvs, "options") ?? return BsonError { msg: "$regularExpression missing options" }
+          pat = jval_str(pv) ?? return BsonError { msg: "$regularExpression pattern must be string" }
+          opt = jval_str(ov) ?? return BsonError { msg: "$regularExpression options must be string" }
+          if str_has_nul(pat) || str_has_nul(opt) {
+            return BsonError { msg: "$regularExpression cannot contain NUL byte" }
+          }
+          return BsonValue.regex(Regex { pattern: pat, options: opt })
+        }
+        else { return BsonError { msg: "$regularExpression must be an object" } }
+      }
+    }
+    if k0 == "$code" {
+      s = jval_str(v0) ?? return BsonError { msg: "$code must be a string" }
+      return BsonValue.code(Code { code: s })
+    }
+    if k0 == "$symbol" {
+      s = jval_str(v0) ?? return BsonError { msg: "$symbol must be a string" }
+      return BsonValue.symbol(Symbol { value: s })
+    }
+    if k0 == "$dbPointer" {
+      switch v0 {
+        case jobj (pks, pvs) {
+          if pks.size != 2 {
+            return BsonError { msg: "$dbPointer must have $ref and $id" }
+          }
+          rv = obj_find(pks, pvs, "$ref") ?? return BsonError { msg: "$dbPointer missing $ref" }
+          iv = obj_find(pks, pvs, "$id") ?? return BsonError { msg: "$dbPointer missing $id" }
+          ref_s = jval_str(rv) ?? return BsonError { msg: "$dbPointer $ref must be string" }
+          id_b = jval_to_bson(iv)?
+          switch id_b {
+            case oid (o) { return BsonValue.dbpointer(DbPointer { ref_ns: ref_s, oid: o }) }
+            else { return BsonError { msg: "$dbPointer $id must be $oid" } }
+          }
+        }
+        else { return BsonError { msg: "$dbPointer must be an object" } }
+      }
+    }
+    if k0 == "$undefined" {
+      b = jval_bool(v0) ?? return BsonError { msg: "$undefined must be true" }
+      if !b {
+        return BsonError { msg: "$undefined must be true" }
+      }
+      return BsonValue.undef
+    }
+    if k0 == "$minKey" {
+      n = jval_int(v0) ?? return BsonError { msg: "$minKey must be 1" }
+      if n != 1 {
+        return BsonError { msg: "$minKey must be 1" }
+      }
+      return BsonValue.min_key
+    }
+    if k0 == "$maxKey" {
+      n = jval_int(v0) ?? return BsonError { msg: "$maxKey must be 1" }
+      if n != 1 {
+        return BsonError { msg: "$maxKey must be 1" }
+      }
+      return BsonValue.max_key
+    }
+  } else if ks.size == 2 {
+    // CodeWithScope: {"$code": "...", "$scope": {...}}
+    if cv = obj_find(ks, vs, "$code") {
+      if sv = obj_find(ks, vs, "$scope") {
+        code_s = jval_str(cv) ?? return BsonError { msg: "$code must be a string" }
+        switch sv {
+          case jobj (sks, svs) {
+            scope_doc = jobj_to_plain_doc(sks, svs)?
+            return BsonValue.code_w_scope(CodeWithScope { code: code_s, scope: scope_doc })
+          }
+          else { return BsonError { msg: "$scope must be an object" } }
+        }
+      }
+    }
+    // Legacy binary: {"$binary": "<b64>", "$type": "<hex>"}
+    if bv = obj_find(ks, vs, "$binary") {
+      if tv = obj_find(ks, vs, "$type") {
+        b64 = jval_str(bv) ?? return BsonError { msg: "legacy $binary must be string" }
+        ts = jval_str(tv) ?? return BsonError { msg: "legacy $type must be string" }
+        sub = parse_hex_subtype(ts)?
+        data = b64.bytes.from_base64() else _ {
+          return BsonError { msg: "invalid base64 in legacy $binary" }
+        }
+        return BsonValue.bin(Binary { subtype: sub, data: data })
+      }
+    }
+    // Legacy regex: {"$regex": "...", "$options": "..."}
+    if rv = obj_find(ks, vs, "$regex") {
+      if ov = obj_find(ks, vs, "$options") {
+        pat = jval_str(rv) ?? return BsonError { msg: "$regex must be string" }
+        opt = jval_str(ov) ?? return BsonError { msg: "$options must be string" }
+        if str_has_nul(pat) || str_has_nul(opt) {
+          return BsonError { msg: "$regex cannot contain NUL byte" }
+        }
+        return BsonValue.regex(Regex { pattern: pat, options: opt })
+      }
+    }
+  }
+  // Reject reserved Extended JSON type wrappers with unexpected extra fields.
+  for k in ks {
+    if is_reserved_ej_key(k) {
+      return BsonError { msg: "invalid Extended JSON wrapper with extra fields: ${k}" }
+    }
+  }
+  doc = jobj_to_plain_doc(ks, vs)?
+  BsonValue.doc(doc)
+}
+
+fn jobj_to_plain_doc(ks: Array(String), vs: Array(JVal)): Document | BsonError {
+  doc = Document.new()
+  for i in 0..ks.size {
+    if str_has_nul(ks[i]) {
+      return BsonError { msg: "BSON document key cannot contain NUL byte" }
+    }
+    v = jval_to_bson(vs[i])?
+    _ = doc.push(ks[i], v)
+  }
+  doc
+}
+
+pub fn from_extjson(raw: String): Document | BsonError {
+  p = JsonParser.new(raw)
+  p.skip_ws()
+  top = p.parse_object(0)?
+  p.skip_ws()
+  if p.pos != p.bs.size {
+    return BsonError { msg: "trailing characters after Extended JSON object" }
+  }
+  switch top {
+    case jobj (ks, vs) { jobj_to_plain_doc(ks, vs) }
+    else { BsonError { msg: "expected top-level JSON object" } }
+  }
+}

@@ -1,0 +1,8 @@
+deps/
+coverage/
+bin/
+*.o
+*.out
+bench/bench_bson_avant
+bench/bench_bson_c
+bench/bench_bson_cr

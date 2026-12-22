@@ -1,0 +1,234 @@
+// Core BSON 1.1 value types, ordered Document, and BsonError for pure-Avant BSON.
+
+import std.hex
+import std.random
+import std.time
+
+pub const type_double = 1
+pub const type_string = 2
+pub const type_document = 3
+pub const type_array = 4
+pub const type_binary = 5
+pub const type_undefined = 6
+pub const type_oid = 7
+pub const type_bool = 8
+pub const type_datetime = 9
+pub const type_null = 10
+pub const type_regex = 11
+pub const type_dbpointer = 12
+pub const type_code = 13
+pub const type_symbol = 14
+pub const type_code_w_scope = 15
+pub const type_int32 = 16
+pub const type_timestamp = 17
+pub const type_int64 = 18
+pub const type_decimal128 = 19
+pub const type_min_key = 255
+pub const type_max_key = 127
+
+pub const subtype_generic = 0
+pub const subtype_function = 1
+pub const subtype_binary_old = 2
+pub const subtype_uuid_old = 3
+pub const subtype_uuid = 4
+pub const subtype_md5 = 5
+pub const subtype_encrypted = 6
+pub const subtype_column = 7
+pub const subtype_sensitive = 8
+pub const subtype_vector = 9
+pub const subtype_user = 128
+
+pub struct BsonError: Error {
+  pub msg: String
+
+  pub fn message: String {
+    self.msg
+  }
+}
+
+pub struct ObjectId {
+  pub bytes: Bytes
+
+  pub fn self.generate: ObjectId {
+    sec = time.now().unix_ms() / 1000
+    rnd = random.bytes(8)
+    buf = Buf.new(12)
+    buf.push_byte((sec >> 24) & 255)
+    buf.push_byte((sec >> 16) & 255)
+    buf.push_byte((sec >> 8) & 255)
+    buf.push_byte(sec & 255)
+    buf.push_bytes(rnd)
+    ObjectId { bytes: buf.to_bytes() }
+  }
+
+  pub fn self.from_bytes(bs: Bytes): ObjectId | BsonError {
+    if bs.size != 12 {
+      return BsonError { msg: "ObjectId requires exactly 12 bytes, got ${bs.size}" }
+    }
+    ObjectId { bytes: bs }
+  }
+
+  pub fn self.parse(s: String): ObjectId | BsonError {
+    if s.size != 24 {
+      return BsonError { msg: "ObjectId hex must be 24 characters, got ${s.size}" }
+    }
+    bs = hex.decode(s) else _ {
+      return BsonError { msg: "invalid ObjectId hex: ${s}" }
+    }
+    ObjectId { bytes: bs }
+  }
+
+  pub fn to_hex: String {
+    hex.encode(self.bytes)
+  }
+
+  pub fn timestamp_sec: Int {
+    ((self.bytes[0] & 255) << 24) | ((self.bytes[1] & 255) << 16) | ((self.bytes[2] & 255) << 8) | (self.bytes[3] & 255)
+  }
+}
+
+pub struct Binary {
+  pub subtype: Int
+  pub data: Bytes
+
+  pub fn self.of(data: Bytes, subtype: Int = 0): Binary {
+    Binary { subtype: subtype, data: data }
+  }
+}
+
+pub struct DateTime {
+  pub ms: Int
+
+  pub fn self.now: DateTime {
+    DateTime { ms: time.now().unix_ms() }
+  }
+
+  pub fn self.from_time(t: time.Time): DateTime {
+    DateTime { ms: t.unix_ms() }
+  }
+
+  pub fn to_time: time.Time {
+    time.from_unix_ms(self.ms)
+  }
+}
+
+pub struct Timestamp {
+  pub t: Int
+  pub i: Int
+}
+
+pub struct Regex {
+  pub pattern: String
+  pub options: String
+}
+
+pub struct Code {
+  pub code: String
+}
+
+pub struct Symbol {
+  pub value: String
+}
+
+pub struct DbPointer {
+  pub ref_ns: String
+  pub oid: ObjectId
+}
+
+pub struct Decimal128 {
+  pub lo: UInt64
+  pub hi: UInt64
+}
+
+pub struct CodeWithScope {
+  pub code: String
+  pub scope: Document
+}
+
+pub enum BsonValue {
+  double(Float64)
+  str(String)
+  doc(Document)
+  arr(Array(BsonValue))
+  bin(Binary)
+  undef
+  oid(ObjectId)
+  bool_val(Bool)
+  datetime(DateTime)
+  null_val
+  regex(Regex)
+  dbpointer(DbPointer)
+  code(Code)
+  symbol(Symbol)
+  code_w_scope(CodeWithScope)
+  int32(Int)
+  timestamp(Timestamp)
+  int64(Int)
+  decimal128(Decimal128)
+  min_key
+  max_key
+}
+
+// Ordered BSON document preserving insertion order and allowing duplicate keys
+// (as required by the BSON 1.1 specification).
+pub class Document {
+  pub keys: Array(String)
+  pub vals: Array(BsonValue)
+
+  pub fn initialize {
+    self.keys = []
+    self.vals = []
+  }
+
+  pub fn self.with_capacity(cap: Int): Document {
+    _ = cap
+    Document.new()
+  }
+
+  pub fn size: Int {
+    self.keys.size
+  }
+
+  pub fn is_empty: Bool {
+    self.keys.size == 0
+  }
+
+  // Appends a key/value pair preserving exact order (even if key already exists).
+  pub fn push(key: String, val: BsonValue): Document {
+    self.keys.push(key)
+    self.vals.push(val)
+    self
+  }
+
+  // Sets or appends a key/value pair (replaces first occurrence if present).
+  pub fn set(key: String, val: BsonValue): Document {
+    for i in 0..self.keys.size {
+      if self.keys[i] == key {
+        self.vals[i] = val
+        return self
+      }
+    }
+    self.keys.push(key)
+    self.vals.push(val)
+    self
+  }
+
+  // Returns the first value matching `key`, or `nil`.
+  pub fn get(key: String): BsonValue? {
+    for i in 0..self.keys.size {
+      if self.keys[i] == key {
+        return self.vals[i]
+      }
+    }
+    nil
+  }
+
+  pub fn has(key: String): Bool {
+    for i in 0..self.keys.size {
+      if self.keys[i] == key {
+        return true
+      }
+    }
+    false
+  }
+}

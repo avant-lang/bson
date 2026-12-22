@@ -1,0 +1,139 @@
+// Pure-Avant BSON 1.1 release benchmark (apples-to-apples vs C libbson2 and Crystal alumna/bson.cr).
+
+import bson { Binary, BsonIter, BsonValue, BsonWriter, DateTime, Document, ObjectId, decode, encode, subtype_generic, type_array, type_document }
+import std.time
+
+fn walk_iter(bs: Bytes): Int {
+  it = BsonIter.open(bs) else _ { return 0 }
+  cnt = 0
+  while true {
+    more = it.next() else _ { break }
+    if !more {
+      break
+    }
+    cnt += 1
+    if it.tag == type_document || it.tag == type_array {
+      if sub = it.sub_iter() {
+        while true {
+          smore = sub.next() else _ { break }
+          if !smore { break }
+          cnt += 1
+        }
+      } else _ {
+      }
+    }
+  }
+  cnt
+}
+
+fn build_nested_bytes(oid: ObjectId, blob: Bytes): Bytes {
+  w = BsonWriter.new(512)
+  st = w.begin_doc()
+  _ = w.write_oid("_id", oid)
+  _ = w.write_string("name", "Alice Johnson")
+  w.buf.push_byte(type_document)
+  w.buf.push_str("address")
+  w.buf.push_byte(0)
+  st_addr = w.begin_doc()
+  _ = w.write_string("street", "123 Main St")
+  _ = w.write_string("city", "Metropolis")
+  _ = w.write_string("zip", "10001")
+  _ = w.end_doc(st_addr)
+  w.buf.push_byte(type_array)
+  w.buf.push_str("tags")
+  w.buf.push_byte(0)
+  st_tags = w.begin_doc()
+  _ = w.write_string("0", "avant")
+  _ = w.write_string("1", "bson")
+  _ = w.write_string("2", "mongo")
+  _ = w.write_string("3", "fast")
+  _ = w.write_string("4", "pure")
+  _ = w.write_string("5", "binary")
+  _ = w.write_string("6", "codec")
+  _ = w.write_string("7", "v1")
+  _ = w.end_doc(st_tags)
+  _ = w.write_binary("payload", Binary.of(blob, subtype: subtype_generic))
+  _ = w.end_doc(st)
+  w.to_bytes()
+}
+
+fn build_small_bytes(oid: ObjectId): Bytes {
+  w = BsonWriter.new(128)
+  st = w.begin_doc()
+  _ = w.write_oid("_id", oid)
+  _ = w.write_string("name", "Alice Johnson")
+  _ = w.write_string("email", "alice@example.com")
+  _ = w.write_int32("age", 34)
+  _ = w.write_double("score", 98.75)
+  _ = w.write_bool("active", true)
+  _ = w.write_datetime("created_at", DateTime { ms: 1700000000000 })
+  _ = w.end_doc(st)
+  w.to_bytes()
+}
+
+fn build_nested_doc(oid: ObjectId, blob: Bytes): Document {
+  addr = Document.new()
+  _ = addr.push("street", BsonValue.str("123 Main St"))
+  _ = addr.push("city", BsonValue.str("Metropolis"))
+  _ = addr.push("zip", BsonValue.str("10001"))
+
+  tags: Array(BsonValue) = [
+    BsonValue.str("avant"), BsonValue.str("bson"), BsonValue.str("mongo"), BsonValue.str("fast"),
+    BsonValue.str("pure"), BsonValue.str("binary"), BsonValue.str("codec"), BsonValue.str("v1")
+  ]
+
+  doc = Document.new()
+  _ = doc.push("_id", BsonValue.oid(oid))
+  _ = doc.push("name", BsonValue.str("Alice Johnson"))
+  _ = doc.push("address", BsonValue.doc(addr))
+  _ = doc.push("tags", BsonValue.arr(tags))
+  _ = doc.push("payload", BsonValue.bin(Binary.of(blob, subtype: subtype_generic)))
+  doc
+}
+
+fn main {
+  oid = ObjectId.parse("507f1f77bcf86cd799439011") else e { panic(e.message()) }
+  blob_buf = Buf.new(256)
+  for i in 0..256 {
+    blob_buf.push_byte(i & 255)
+  }
+  blob = blob_buf.to_bytes()
+  small_bytes = build_small_bytes(oid)
+  nested_doc = build_nested_doc(oid, blob)
+  nested_bytes = encode(nested_doc) else e { panic(e.message()) }
+
+  // 1. encode_small (500k streaming BsonWriter)
+  n_small = 500000
+  sink = 0
+  t0 = time.now()
+  for _i in 0..n_small {
+    bs = build_small_bytes(oid)
+    sink += bs.size
+  }
+  dt_enc_small = time.now().diff_ms(t0)
+
+  // 2. decode_small (500k zero-copy BsonIter, apples-to-apples with C bson_iter_t & Crystal BSON.view)
+  t1 = time.now()
+  for _i in 0..n_small {
+    sink += walk_iter(small_bytes)
+  }
+  dt_dec_small = time.now().diff_ms(t1)
+
+  // 3. encode_nested (100k streaming BsonWriter, apples-to-apples with C & Crystal builders)
+  n_nested = 100000
+  t2 = time.now()
+  for _i in 0..n_nested {
+    bs = build_nested_bytes(oid, blob)
+    sink += bs.size
+  }
+  dt_enc_nested = time.now().diff_ms(t2)
+
+  // 4. decode_nested (100k zero-copy BsonIter)
+  t3 = time.now()
+  for _i in 0..n_nested {
+    sink += walk_iter(nested_bytes)
+  }
+  dt_dec_nested = time.now().diff_ms(t3)
+
+  print("avant: enc_small=${dt_enc_small}ms dec_small=${dt_dec_small}ms enc_nested=${dt_enc_nested}ms dec_nested=${dt_dec_nested}ms (sink=${sink})\n")
+}

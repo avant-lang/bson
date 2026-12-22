@@ -1,0 +1,301 @@
+// Official MongoDB BSON Corpus Specifications Test Suite runner (all 31 JSON files).
+// Exercises valid round-trips (canonical/degenerate BSON, canonical/relaxed/degenerate
+// Extended JSON), decodeErrors, and parseErrors across all 21 BSON 1.1 types.
+
+import bson
+import std.fs
+import std.hex
+import std.json
+import std.testing
+
+fn json_str_field(v: json.Json, key: String): String? {
+  if child = v.get(key) {
+    return child.str()
+  }
+  nil
+}
+
+fn json_bool_field(v: json.Json, key: String): Bool {
+  if child = v.get(key) {
+    return child.bool() ?? false
+  }
+  false
+}
+
+// Structural JSON equality (ignoring whitespace differences in spec fixtures).
+fn json_eq(a: json.Json, b: json.Json): Bool {
+  if sa = a.str(), sb = b.str() {
+    return sa == sb
+  }
+  if ba = a.bool(), bb = b.bool() {
+    return ba == bb
+  }
+  if a.is_null() && b.is_null() {
+    return true
+  }
+  if fa = a.f64(), fb = b.f64() {
+    return fa == fb
+  }
+  if a.is_arr() && b.is_arr() {
+    al: Array(json.Json) = []
+    if it = a.arr() {
+      for x in it { al.push(x) }
+    }
+    bl: Array(json.Json) = []
+    if it = b.arr() {
+      for x in it { bl.push(x) }
+    }
+    if al.size != bl.size {
+      return false
+    }
+    for i in 0..al.size {
+      if !json_eq(al[i], bl[i]) {
+        return false
+      }
+    }
+    return true
+  }
+  if a.is_obj() && b.is_obj() {
+    ak: Array(String) = []
+    av: Array(json.Json) = []
+    if it = a.members() {
+      for pair in it {
+        ak.push(pair.name)
+        av.push(pair.value)
+      }
+    }
+    bk: Array(String) = []
+    bv: Array(json.Json) = []
+    if it = b.members() {
+      for pair in it {
+        bk.push(pair.name)
+        bv.push(pair.value)
+      }
+    }
+    if ak.size != bk.size {
+      return false
+    }
+    // Per MongoDB BSON Corpus spec, `$numberDouble` values compare as IEEE 754 doubles.
+    if ak.size == 1 && ak[0] == "$numberDouble" && bk[0] == "$numberDouble" {
+      if sa = av[0].str(), sb = bv[0].str() {
+        if sa == sb { return true }
+        if fa = sa.to_f(), fb = sb.to_f() {
+          return fa == fb && (fa.to_bits() == fb.to_bits())
+        }
+      }
+    }
+    for i in 0..ak.size {
+      if ak[i] != bk[i] || !json_eq(av[i], bv[i]) {
+        return false
+      }
+    }
+    return true
+  }
+  false
+}
+
+fn extjson_equiv(actual: String, expected: String): Bool {
+  if actual == expected {
+    return true
+  }
+  ja = json.Json.parse(actual) else _ { return false }
+  jb = json.Json.parse(expected) else _ { return false }
+  json_eq(ja, jb)
+}
+
+fn main: Int {
+  t = testing.Test.new()
+  spec_dir = "spec/bson-corpus"
+  files = fs.list(spec_dir) ?? []
+  files.sort()
+
+  t.test("official MongoDB BSON Corpus Specifications Test Suite", () {
+    total_valid = 0
+    total_decode_err = 0
+    total_parse_err = 0
+    failures = 0
+
+    for fname in files {
+      if !fname.ends_with(".json") {
+        continue
+      }
+      raw = fs.read("${spec_dir}/${fname}") else e {
+        t.fail("cannot read ${fname}: ${e.message()}")
+        continue
+      }
+      root = json.Json.parse(raw) else e {
+        t.fail("cannot parse ${fname}: ${e.message}")
+        continue
+      }
+      bson_type = json_str_field(root, "bson_type") ?? ""
+
+      // 1. Valid cases
+      if valid_arr = root.get("valid"), it = valid_arr.arr() {
+        for vc in it {
+          desc = json_str_field(vc, "description") ?? "?"
+          c_bson_hex = (json_str_field(vc, "canonical_bson") ?? "").to_lower()
+          c_ej = json_str_field(vc, "canonical_extjson")
+          r_ej = json_str_field(vc, "relaxed_extjson")
+          d_bson_hex = json_str_field(vc, "degenerate_bson")
+          d_ej = json_str_field(vc, "degenerate_extjson")
+          lossy = json_bool_field(vc, "lossy")
+          total_valid += 1
+
+          c_bytes = hex.decode(c_bson_hex) else _ {
+            t.fail("${fname} [${desc}]: bad hex")
+            failures += 1
+            continue
+          }
+          doc = bson.decode(c_bytes) else e {
+            t.fail("${fname} [${desc}]: decode(canonical_bson) failed: ${e.message()}")
+            failures += 1
+            continue
+          }
+          re_bytes = bson.encode(doc) else e {
+            t.fail("${fname} [${desc}]: encode(doc) failed: ${e.message()}")
+            failures += 1
+            continue
+          }
+          re_hex = hex.encode(re_bytes)
+          if re_hex != c_bson_hex {
+            t.fail("${fname} [${desc}]: roundtrip hex mismatch: got ${re_hex}, want ${c_bson_hex}")
+            failures += 1
+            continue
+          }
+
+          if want_cej = c_ej {
+            got_cej = bson.to_extjson(doc, relaxed: false)
+            if !extjson_equiv(got_cej, want_cej) {
+              t.fail("${fname} [${desc}]: canonical_extjson mismatch: got ${got_cej}, want ${want_cej}")
+              failures += 1
+              continue
+            }
+            if !lossy {
+              parsed_cej = bson.from_extjson(want_cej) else e {
+                t.fail("${fname} [${desc}]: from_extjson(canonical_extjson) failed: ${e.message()}")
+                failures += 1
+                continue
+              }
+              cej_bytes = bson.encode(parsed_cej) else e {
+                t.fail("${fname} [${desc}]: encode(from_extjson) failed: ${e.message()}")
+                failures += 1
+                continue
+              }
+              if hex.encode(cej_bytes) != c_bson_hex {
+                t.fail("${fname} [${desc}]: from_extjson->bson mismatch: got ${hex.encode(cej_bytes)}, want ${c_bson_hex}")
+                failures += 1
+                continue
+              }
+            }
+          }
+
+          if want_rej = r_ej {
+            got_rej = bson.to_extjson(doc, relaxed: true)
+            if !extjson_equiv(got_rej, want_rej) {
+              t.fail("${fname} [${desc}]: relaxed_extjson mismatch: got ${got_rej}, want ${want_rej}")
+              failures += 1
+              continue
+            }
+            if !lossy {
+              parsed_rej = bson.from_extjson(want_rej) else e {
+                t.fail("${fname} [${desc}]: from_extjson(relaxed_extjson) failed: ${e.message()}")
+                failures += 1
+                continue
+              }
+              got_rej2 = bson.to_extjson(parsed_rej, relaxed: true)
+              if !extjson_equiv(got_rej2, want_rej) {
+                t.fail("${fname} [${desc}]: relaxed roundtrip mismatch: got ${got_rej2}, want ${want_rej}")
+                failures += 1
+                continue
+              }
+            }
+          }
+
+          if deg_hex = d_bson_hex {
+            d_bytes = hex.decode(deg_hex) else _ { continue }
+            d_doc = bson.decode(d_bytes) else e {
+              t.fail("${fname} [${desc}]: decode(degenerate_bson) failed: ${e.message()}")
+              failures += 1
+              continue
+            }
+            d_re = bson.encode(d_doc) else e {
+              t.fail("${fname} [${desc}]: encode(degenerate_bson) failed: ${e.message()}")
+              failures += 1
+              continue
+            }
+            if hex.encode(d_re) != c_bson_hex {
+              t.fail("${fname} [${desc}]: degenerate_bson canonical mismatch: got ${hex.encode(d_re)}, want ${c_bson_hex}")
+              failures += 1
+              continue
+            }
+          }
+
+          if deg_ej = d_ej {
+            if !lossy {
+              d_doc2 = bson.from_extjson(deg_ej) else e {
+                t.fail("${fname} [${desc}]: from_extjson(degenerate_extjson) failed: ${e.message()}")
+                failures += 1
+                continue
+              }
+              d_re2 = bson.encode(d_doc2) else e {
+                t.fail("${fname} [${desc}]: encode(degenerate_extjson) failed: ${e.message()}")
+                failures += 1
+                continue
+              }
+              if hex.encode(d_re2) != c_bson_hex {
+                t.fail("${fname} [${desc}]: degenerate_extjson->bson mismatch: got ${hex.encode(d_re2)}, want ${c_bson_hex}")
+                failures += 1
+                continue
+              }
+            }
+          }
+        }
+      }
+
+      // 2. decodeErrors cases
+      if derr_arr = root.get("decodeErrors"), it = derr_arr.arr() {
+        for dc in it {
+          desc = json_str_field(dc, "description") ?? "?"
+          bad_hex = json_str_field(dc, "bson") ?? ""
+          total_decode_err += 1
+          bad_bytes = hex.decode(bad_hex) else _ { continue }
+          if _ = bson.decode(bad_bytes) {
+            t.fail("${fname} [${desc}]: decodeError was unexpectedly accepted (${bad_hex})")
+            failures += 1
+          } else _ {
+          }
+        }
+      }
+
+      // 3. parseErrors cases
+      if perr_arr = root.get("parseErrors"), it = perr_arr.arr() {
+        for pc in it {
+          desc = json_str_field(pc, "description") ?? "?"
+          raw_s = json_str_field(pc, "string") ?? ""
+          total_parse_err += 1
+          if bson_type == "0x13" {
+            if _ = bson.parse_decimal128(raw_s) {
+              t.fail("${fname} [${desc}]: parse_decimal128 unexpectedly accepted '${raw_s}'")
+              failures += 1
+            } else _ {
+            }
+          } else {
+            if _ = bson.from_extjson(raw_s) {
+              t.fail("${fname} [${desc}]: from_extjson unexpectedly accepted '${raw_s}'")
+              failures += 1
+            } else _ {
+            }
+          }
+        }
+      }
+    }
+
+    t.check(total_valid > 200, "ran >200 official valid BSON corpus cases (got ${total_valid})")
+    t.check(total_decode_err > 50, "ran >50 official decodeError BSON corpus cases (got ${total_decode_err})")
+    t.check(total_parse_err > 20, "ran >20 official parseError BSON corpus cases (got ${total_parse_err})")
+    t.check_eq(failures, 0, "all official MongoDB BSON Corpus cases passed (${total_valid} valid, ${total_decode_err} decodeErrors, ${total_parse_err} parseErrors)")
+    nil
+  })
+
+  t.finish()
+}

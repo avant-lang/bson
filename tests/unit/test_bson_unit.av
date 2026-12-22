@@ -1,0 +1,247 @@
+// Bottom-up unit tests for avant-bson covering Document API, ObjectId,
+// streaming BsonWriter, error/boundary paths, and Decimal128 edge cases.
+
+import bson { Binary, BsonError, BsonIter, BsonValue, BsonWriter, DateTime, Document, ObjectId, Timestamp, decode, from_extjson, subtype_binary_old, subtype_generic, to_extjson, type_bool, type_document, type_double, type_int32, type_int64, type_oid, type_string }
+import std.testing
+import std.time
+
+fn is_err_void(r: Void | BsonError): Bool {
+  switch r {
+    case BsonError { true }
+    else { false }
+  }
+}
+
+fn main: Int {
+  t = testing.Test.new()
+
+  t.test("ObjectId generate, parse, from_bytes, timestamp", () {
+    o1 = ObjectId.generate()
+    o2 = ObjectId.generate()
+    t.check(o1.to_hex().size == 24 && o2.to_hex().size == 24 && o1.to_hex() != o2.to_hex(), "distinct 24-hex ObjectIds")
+    t.check(o1.timestamp_sec() > 1700000000, "reasonable unix timestamp")
+    p = ObjectId.parse(o1.to_hex()) else e { panic(e.message()) }
+    t.check_eq(p.to_hex(), o1.to_hex(), "parse roundtrip")
+    fb = ObjectId.from_bytes(o1.bytes) else e { panic(e.message()) }
+    t.check_eq(fb.to_hex(), o1.to_hex(), "from_bytes roundtrip")
+
+    if _ = ObjectId.from_bytes("short".bytes) { t.fail("short oid") } else _ { t.check(true, "short from_bytes rejected") }
+    if _ = ObjectId.parse("short") { t.fail("short hex") } else _ { t.check(true, "short hex rejected") }
+    if _ = ObjectId.parse("zzzzzzzzzzzzzzzzzzzzzzzz") { t.fail("bad hex") } else _ { t.check(true, "invalid hex rejected") }
+    nil
+  })
+
+  t.test("Document API: push, set, get, has, duplicate keys, DateTime, Binary", () {
+    doc = Document.with_capacity(4)
+    t.check(doc.is_empty(), "new doc is empty")
+    _ = doc.push("a", BsonValue.int32(1))
+    _ = doc.push("a", BsonValue.int32(2))
+    t.check_eq(doc.size(), 2, "push preserves duplicate keys")
+    t.check(doc.has("a") && !doc.has("missing"), "has check")
+    _ = doc.set("a", BsonValue.int32(10))
+    _ = doc.set("b", BsonValue.str("hi"))
+    t.check_eq(doc.size(), 3, "set updates first matching key and appends new")
+    first_a = if v = doc.get("a") {
+      switch v { case int32 (n) { n } else { -1 } }
+    } else { -1 }
+    t.check_eq(first_a, 10, "get returns updated first value")
+    t.check(doc.get("missing").is_nil(), "missing key -> nil")
+
+    dt_now = DateTime.now()
+    dt_t = DateTime.from_time(dt_now.to_time())
+    t.check_eq(dt_t.ms, dt_now.ms, "DateTime <-> Time roundtrip")
+
+    bin = Binary.of("abc".bytes, subtype: subtype_generic)
+    t.check_eq(bin.subtype, 0, "Binary.of default subtype")
+    nil
+  })
+
+  t.test("BsonWriter streaming API and encoder error checks", () {
+    w = BsonWriter.new(64)
+    st = w.begin_doc()
+    w.write_string("name", "Avant") else e { panic(e.message()) }
+    w.write_int32("i32", 42) else e { panic(e.message()) }
+    w.write_int64("i64", 9000000000) else e { panic(e.message()) }
+    w.write_double("f", 3.5) else e { panic(e.message()) }
+    w.write_bool("ok", true) else e { panic(e.message()) }
+    w.write_null("nil") else e { panic(e.message()) }
+    w.write_oid("_id", ObjectId.generate()) else e { panic(e.message()) }
+    w.write_datetime("ts", DateTime { ms: 1700000000000 }) else e { panic(e.message()) }
+    w.write_binary("bin", Binary.of("xyz".bytes, subtype: subtype_binary_old)) else e { panic(e.message()) }
+    w.end_doc(st) else e { panic(e.message()) }
+
+    decoded = decode(w.to_bytes()) else e { panic(e.message()) }
+    t.check_eq(decoded.size(), 9, "streamed doc decoded all 9 fields")
+
+    // Encoder validation errors
+    bad_w = BsonWriter.new(16)
+    t.check(is_err_void(bad_w.write_int32("x", 3000000000)), "int32 overflow rejected")
+    t.check(is_err_void(bad_w.write_string("a\u{0}b", "v")), "NUL in key rejected")
+    t.check(is_err_void(bad_w.write_binary("b", Binary { subtype: 300, data: "".bytes })), "bad binary subtype rejected")
+    t.check(is_err_void(bad_w.write_oid("o", ObjectId { bytes: "123".bytes })), "bad oid bytes rejected")
+    t.check(is_err_void(bad_w.write_value("ts", BsonValue.timestamp(Timestamp { t: -1, i: 0 }))), "negative timestamp rejected")
+    if _ = decode("123".bytes) { t.fail("short bson") } else _ { t.check(true, "short buffer rejected") }
+    nil
+  })
+
+  t.test("Extended JSON error paths and $uuid / legacy forms", () {
+    u_doc = from_extjson("{\"u\":{\"$uuid\":\"00112233-4455-6677-8899-aabbccddeeff\"}}") else e { panic(e.message()) }
+    t.check(to_extjson(u_doc, relaxed: false).contains("\"subType\":\"04\""), "$uuid decodes to Binary subtype 04")
+    leg_doc = from_extjson("{\"r\":{\"$regex\":\"abc\",\"$options\":\"mi\"}}") else e { panic(e.message()) }
+    t.check(to_extjson(leg_doc, relaxed: false).contains("\"options\":\"im\""), "legacy $regex sorts options")
+
+    bad_jsons = [
+      "",
+      "{",
+      "[]",
+      "{\"a\":1} trailing",
+      "{\"a\":{\"$oid\":\"bad\"}}",
+      "{\"a\":{\"$numberInt\":\"999999999999\"}}",
+      "{\"a\":{\"$numberLong\":\"abc\"}}",
+      "{\"a\":{\"$numberDouble\":\"xyz\"}}",
+      "{\"a\":{\"$uuid\":\"bad\"}}",
+      "{\"a\":{\"$binary\":{\"base64\":\"!!!\",\"subType\":\"00\"}}}",
+      "{\"a\":{\"$undefined\":false}}",
+      "{\"a\":{\"$minKey\":2}}",
+      "{\"a\":{\"$maxKey\":2}}",
+      "{\"a\":{\"$timestamp\":{\"t\":-1,\"i\":0}}}"
+    ]
+    all_bad = true
+    for bj in bad_jsons {
+      if _ = from_extjson(bj) {
+        all_bad = false
+      } else _ {
+      }
+    }
+    t.check(all_bad, "all malformed Extended JSON inputs rejected")
+
+    // UTF-16 surrogate pairs, control escapes, scientific JSON numbers, and unpaired surrogates
+    ej_uni = from_extjson("{\"emoji\":\"\\uD83D\\uDE00\",\"esc\":\"\\b\\f\\n\\r\\t\\\"\\\\\\/\\u0001\",\"sci\":1.5e-2}") else e { panic(e.message()) }
+    out_uni = to_extjson(ej_uni, relaxed: true)
+    t.check(out_uni.contains("\\b\\f\\n\\r\\t") && out_uni.contains("\\u0001"), "control escapes roundtrip")
+    if _ = from_extjson("{\"bad\":\"\\uD83D\"}") { t.fail("unpaired high surrogate") } else _ { t.check(true, "unpaired high surrogate rejected") }
+    if _ = from_extjson("{\"bad\":\"\\uDC00\"}") { t.fail("unpaired low surrogate") } else _ { t.check(true, "unpaired low surrogate rejected") }
+
+    // Audit regression tests: $binary/$scope extra fields, relaxed $date 3-digit millis, +HHMM tz, invalid UTF-8 JSON
+    if _ = from_extjson("{\"b\":{\"$binary\":{\"base64\":\"\",\"subType\":\"00\",\"extra\":1}}}") { t.fail("$binary extra") } else _ { t.check(true, "$binary extra field rejected") }
+    if _ = from_extjson("{\"c\":{\"$code\":\"x\",\"$scope\":{},\"extra\":1}}") { t.fail("$scope extra") } else _ { t.check(true, "$code/$scope extra field rejected") }
+    d_ms = Document.new()
+    _ = d_ms.push("d", BsonValue.datetime(DateTime { ms: 1700000000500 }))
+    ej_ms = to_extjson(d_ms, relaxed: true)
+    t.check(ej_ms.contains(".500Z"), "relaxed $date pads 3-digit millis (.500Z)")
+    d_tz = from_extjson("{\"d\":{\"$date\":\"2020-01-01T00:00:00+0230\"}}") else e { panic(e.message()) }
+    d_tz_utc = from_extjson("{\"d\":{\"$date\":\"2019-12-31T21:30:00Z\"}}") else e { panic(e.message()) }
+    t.check_eq(to_extjson(d_tz, relaxed: false), to_extjson(d_tz_utc, relaxed: false), "$date +HHMM offset matches UTC")
+    bad_utf8_buf = Buf.new(16)
+    bad_utf8_buf.push_str("{\"a\":\"")
+    bad_utf8_buf.push_byte(255)
+    bad_utf8_buf.push_str("\"}")
+    if _ = from_extjson(bad_utf8_buf.to_bytes().to_s()) { t.fail("bad utf8 json") } else _ { t.check(true, "invalid UTF-8 in JSON string rejected") }
+    nil
+  })
+
+  t.test("BsonWriter atomic error handling and end_doc bounds", () {
+    w = BsonWriter.new(32)
+    st = w.begin_doc()
+    w.write_int32("ok", 1) else e { panic(e.message()) }
+    before_len = w.buf.size
+    // Failing write must not leave partial bytes in w.buf
+    t.check(is_err_void(w.write_int32("overflow", 3000000000)), "overflow fails")
+    t.check_eq(w.buf.size, before_len, "failed write_int32 leaves buffer untouched")
+    t.check(is_err_void(w.write_string("bad\u{0}k", "v")), "NUL key fails")
+    t.check_eq(w.buf.size, before_len, "failed write_string leaves buffer untouched")
+    t.check(is_err_void(w.end_doc(-1)), "end_doc rejects negative start")
+    t.check(is_err_void(w.end_doc(999)), "end_doc rejects out-of-range start")
+    w.end_doc(st) else e { panic(e.message()) }
+    dec = decode(w.to_bytes()) else e { panic(e.message()) }
+    t.check_eq(dec.size(), 1, "document remains valid after rolled-back failed writes")
+    nil
+  })
+
+  t.test("BsonIter zero-copy cursor across all element types and error paths", () {
+    w = BsonWriter.new(128)
+    st = w.begin_doc()
+    w.write_oid("_id", ObjectId.generate()) else e { panic(e.message()) }
+    w.write_string("s", "hello") else e { panic(e.message()) }
+    w.write_int32("i32", 42) else e { panic(e.message()) }
+    w.write_int64("i64", 9000000000) else e { panic(e.message()) }
+    w.write_double("f", 2.5) else e { panic(e.message()) }
+    w.write_bool("b", true) else e { panic(e.message()) }
+    sub_doc = Document.new()
+    _ = sub_doc.push("k", BsonValue.str("v"))
+    w.write_value("sub", BsonValue.doc(sub_doc)) else e { panic(e.message()) }
+    w.end_doc(st) else e { panic(e.message()) }
+
+    it = BsonIter.open(w.to_bytes()) else e { panic(e.message()) }
+    // Unpositioned reads must return BsonError, not trap
+    if _ = it.read_i32() { t.fail("unpositioned i32") } else _ { t.check(true, "unpositioned read_i32 returns error") }
+    if _ = it.read_str() { t.fail("unpositioned str") } else _ { t.check(true, "unpositioned read_str returns error") }
+    if _ = it.read_oid() { t.fail("unpositioned oid") } else _ { t.check(true, "unpositioned read_oid returns error") }
+    if _ = it.read_i64() { t.fail("unpositioned i64") } else _ { t.check(true, "unpositioned read_i64 returns error") }
+    if _ = it.read_f64() { t.fail("unpositioned f64") } else _ { t.check(true, "unpositioned read_f64 returns error") }
+    if _ = it.read_bool() { t.fail("unpositioned bool") } else _ { t.check(true, "unpositioned read_bool returns error") }
+
+    seen = 0
+    while true {
+      more = it.next() else e { panic(e.message()) }
+      if !more { break }
+      k = it.key() else e { panic(e.message()) }
+      seen += 1
+      if it.tag == type_oid {
+        oid_v = it.read_oid() else e { panic(e.message()) }
+        t.check_eq(oid_v.to_hex().size, 24, "iter oid")
+        if _ = it.read_i32() { t.fail("wrong tag") } else _ { t.check(true, "mismatched tag read_i32 returns error") }
+      } else if it.tag == type_string {
+        sv = it.read_str() else e { panic(e.message()) }
+        t.check_eq(sv, "hello", "iter str")
+      } else if it.tag == type_int32 {
+        i32_v = it.read_i32() else e { panic(e.message()) }
+        t.check_eq(i32_v, 42, "iter i32")
+      } else if it.tag == type_int64 {
+        i64_v = it.read_i64() else e { panic(e.message()) }
+        t.check_eq(i64_v, 9000000000, "iter i64")
+      } else if it.tag == type_double {
+        f64_v = it.read_f64() else e { panic(e.message()) }
+        t.check(f64_v == 2.5, "iter f64")
+      } else if it.tag == type_bool {
+        b_v = it.read_bool() else e { panic(e.message()) }
+        t.check(b_v, "iter bool")
+      } else if it.tag == type_document {
+        sub = it.sub_iter() else e { panic(e.message()) }
+        has1 = sub.next() else _ { false }
+        t.check(has1, "sub_iter has 1 field")
+        sk = sub.key() else _ { "" }
+        t.check_eq(sk, "k", "sub_iter key")
+      }
+      _ = k
+    }
+    t.check_eq(seen, 7, "BsonIter walked all 7 fields")
+    if _ = BsonIter.open("123".bytes) { t.fail("short iter") } else _ { t.check(true, "BsonIter rejects short buffer") }
+
+    // BsonIter validation parity: invalid bool byte (0x02) and non-NUL string
+    bad_bool = Buf.new(16)
+    bad_bool.push_i32_le(9)
+    bad_bool.push_byte(type_bool)
+    bad_bool.push_byte(97)
+    bad_bool.push_byte(0)
+    bad_bool.push_byte(2)
+    bad_bool.push_byte(0)
+    it_bb = BsonIter.open(bad_bool.to_bytes()) else e { panic(e.message()) }
+    if _ = it_bb.next() { t.fail("bad bool byte") } else _ { t.check(true, "BsonIter rejects bool byte != 0/1") }
+
+    bad_str = Buf.new(16)
+    bad_str.push_i32_le(14)
+    bad_str.push_byte(type_string)
+    bad_str.push_byte(97)
+    bad_str.push_byte(0)
+    bad_str.push_i32_le(2)
+    bad_str.push_byte(120)
+    bad_str.push_byte(121)
+    bad_str.push_byte(0)
+    it_bs = BsonIter.open(bad_str.to_bytes()) else e { panic(e.message()) }
+    if _ = it_bs.next() { t.fail("non-NUL string") } else _ { t.check(true, "BsonIter rejects non-NUL terminated string") }
+    nil
+  })
+
+  t.finish()
+}
