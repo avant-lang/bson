@@ -662,8 +662,18 @@ pub class BsonIter {
   fn initialize(self.bs, self.pos, self.elem_limit, self.depth = 0) {
   }
 
+  pub fn self.empty: BsonIter {
+    BsonIter.new("".bytes, 0, 0, 0)
+  }
+
   pub fn self.open(bs: Bytes, offset: Int = 0, depth: Int = 0): BsonIter | BsonError {
-    if depth > max_depth {
+    it = BsonIter.empty()
+    it.reset(bs, offset: offset, depth: depth)?
+    it
+  }
+
+  pub fn reset(bs: Bytes, offset: Int = 0, depth: Int = 0): Void | BsonError {
+    if depth < 0 || depth > max_depth {
       return BsonError { msg: "BSON maximum nesting depth exceeded" }
     }
     if offset < 0 || offset > bs.size || bs.size - offset < 5 {
@@ -677,111 +687,146 @@ pub class BsonIter {
     if bs[doc_end - 1] != 0 {
       return BsonError { msg: "BSON document missing trailing NUL byte" }
     }
-    BsonIter.new(bs, offset + 4, doc_end - 1, depth)
+    self.bs = bs
+    self.pos = offset + 4
+    self.elem_limit = doc_end - 1
+    self.depth = depth
+    self.tag = 0
+    self.key_start = 0
+    self.key_end = 0
+    self.val_pos = 0
+    self.val_end = 0
+    nil
   }
 
   pub fn next: Bool | BsonError {
-    if self.pos >= self.elem_limit {
+    cur = self.pos
+    lim = self.elem_limit
+    if cur >= lim {
       return false
     }
-    cur = self.pos
-    t = self.bs[cur]
+    data = self.bs
+    t = data[cur]
     if t == 0 {
       return BsonError { msg: "unexpected NUL element tag" }
     }
     kstart = cur + 1
-    nul = self.bs.find(0, kstart) ?? return BsonError { msg: "unterminated BSON cstring" }
-    if nul >= self.elem_limit {
+    // Inline scan for typical short BSON keys (<= 16 bytes) to avoid per-element memchr call overhead.
+    nul = kstart
+    scan_end = if kstart + 16 < lim { kstart + 16 } else { lim }
+    while nul < scan_end && data[nul] != 0 {
+      nul += 1
+    }
+    if nul >= lim {
       return BsonError { msg: "unterminated BSON cstring" }
+    }
+    if data[nul] != 0 {
+      nul = data.find(0, nul) ?? return BsonError { msg: "unterminated BSON cstring" }
+      if nul >= lim {
+        return BsonError { msg: "unterminated BSON cstring" }
+      }
     }
     vpos = nul + 1
     vend = vpos
-    if t == type_double || t == type_datetime || t == type_timestamp || t == type_int64 {
-      vend = vpos + 8
-    } else if t == type_int32 {
-      vend = vpos + 4
-    } else if t == type_bool {
-      if vpos + 1 > self.elem_limit {
-        return BsonError { msg: "truncated BSON boolean" }
+    switch t {
+      case 1, 9, 17, 18 {
+        vend = vpos + 8
       }
-      bv = self.bs[vpos]
-      if bv != 0 && bv != 1 {
-        return BsonError { msg: "invalid BSON boolean byte: ${bv}" }
+      case 16 {
+        vend = vpos + 4
       }
-      vend = vpos + 1
-    } else if t == type_oid {
-      vend = vpos + 12
-    } else if t == type_decimal128 {
-      vend = vpos + 16
-    } else if t == type_null || t == type_undefined || t == type_min_key || t == type_max_key {
-      vend = vpos
-    } else if t == type_string || t == type_code || t == type_symbol {
-      if self.elem_limit - vpos < 4 {
-        return BsonError { msg: "truncated BSON string" }
-      }
-      slen = self.bs.read_i32_le(vpos)
-      if slen < 1 || slen > self.elem_limit - vpos - 4 {
-        return BsonError { msg: "invalid BSON string length" }
-      }
-      vend = vpos + 4 + slen
-      if self.bs[vend - 1] != 0 {
-        return BsonError { msg: "BSON string missing NUL terminator" }
-      }
-    } else if t == type_document || t == type_array || t == type_code_w_scope {
-      if self.elem_limit - vpos < 4 {
-        return BsonError { msg: "truncated BSON nested doc" }
-      }
-      dlen = self.bs.read_i32_le(vpos)
-      min_len = if t == type_code_w_scope { 14 } else { 5 }
-      if dlen < min_len || dlen > self.elem_limit - vpos {
-        return BsonError { msg: "invalid BSON nested doc length" }
-      }
-      vend = vpos + dlen
-    } else if t == type_binary {
-      if self.elem_limit - vpos < 5 {
-        return BsonError { msg: "truncated BSON binary" }
-      }
-      blen = self.bs.read_i32_le(vpos)
-      sub = self.bs[vpos + 4]
-      if blen < 0 || blen > self.elem_limit - vpos - 5 {
-        return BsonError { msg: "invalid BSON binary length" }
-      }
-      if sub == subtype_binary_old {
-        if blen < 4 {
-          return BsonError { msg: "BSON binary subtype 2 shorter than 4 bytes" }
+      case 8 {
+        if vpos + 1 > lim {
+          return BsonError { msg: "truncated BSON boolean" }
         }
-        inner_len = self.bs.read_i32_le(vpos + 5)
-        if inner_len < 0 || inner_len != blen - 4 {
-          return BsonError { msg: "BSON binary subtype 2 inner length mismatch" }
+        bv = data[vpos]
+        if bv != 0 && bv != 1 {
+          return BsonError { msg: "invalid BSON boolean byte: ${bv}" }
+        }
+        vend = vpos + 1
+      }
+      case 7 {
+        vend = vpos + 12
+      }
+      case 19 {
+        vend = vpos + 16
+      }
+      case 6, 10, 127, 255 {
+        vend = vpos
+      }
+      case 2, 13, 14 {
+        if lim - vpos < 4 {
+          return BsonError { msg: "truncated BSON string" }
+        }
+        slen = data.read_i32_le(vpos)
+        if slen < 1 || slen > lim - vpos - 4 {
+          return BsonError { msg: "invalid BSON string length" }
+        }
+        vend = vpos + 4 + slen
+        if data[vend - 1] != 0 {
+          return BsonError { msg: "BSON string missing NUL terminator" }
         }
       }
-      vend = vpos + 5 + blen
-    } else if t == type_regex {
-      n1 = self.bs.find(0, vpos) ?? return BsonError { msg: "unterminated BSON regex pattern" }
-      if n1 >= self.elem_limit {
-        return BsonError { msg: "unterminated BSON regex pattern" }
+      case 3, 4, 15 {
+        if lim - vpos < 4 {
+          return BsonError { msg: "truncated BSON nested doc" }
+        }
+        dlen = data.read_i32_le(vpos)
+        min_len = if t == type_code_w_scope { 14 } else { 5 }
+        if dlen < min_len || dlen > lim - vpos {
+          return BsonError { msg: "invalid BSON nested doc length" }
+        }
+        vend = vpos + dlen
       }
-      n2 = self.bs.find(0, n1 + 1) ?? return BsonError { msg: "unterminated BSON regex options" }
-      if n2 >= self.elem_limit {
-        return BsonError { msg: "unterminated BSON regex options" }
+      case 5 {
+        if lim - vpos < 5 {
+          return BsonError { msg: "truncated BSON binary" }
+        }
+        blen = data.read_i32_le(vpos)
+        sub = data[vpos + 4]
+        if blen < 0 || blen > lim - vpos - 5 {
+          return BsonError { msg: "invalid BSON binary length" }
+        }
+        if sub == subtype_binary_old {
+          if blen < 4 {
+            return BsonError { msg: "BSON binary subtype 2 shorter than 4 bytes" }
+          }
+          inner_len = data.read_i32_le(vpos + 5)
+          if inner_len < 0 || inner_len != blen - 4 {
+            return BsonError { msg: "BSON binary subtype 2 inner length mismatch" }
+          }
+        }
+        vend = vpos + 5 + blen
       }
-      vend = n2 + 1
-    } else if t == type_dbpointer {
-      if self.elem_limit - vpos < 4 {
-        return BsonError { msg: "truncated BSON dbpointer" }
+      case 11 {
+        n1 = data.find(0, vpos) ?? return BsonError { msg: "unterminated BSON regex pattern" }
+        if n1 >= lim {
+          return BsonError { msg: "unterminated BSON regex pattern" }
+        }
+        n2 = data.find(0, n1 + 1) ?? return BsonError { msg: "unterminated BSON regex options" }
+        if n2 >= lim {
+          return BsonError { msg: "unterminated BSON regex options" }
+        }
+        vend = n2 + 1
       }
-      slen = self.bs.read_i32_le(vpos)
-      if slen < 1 || slen > self.elem_limit - vpos - 16 {
-        return BsonError { msg: "invalid BSON dbpointer length" }
+      case 12 {
+        if lim - vpos < 4 {
+          return BsonError { msg: "truncated BSON dbpointer" }
+        }
+        slen = data.read_i32_le(vpos)
+        if slen < 1 || slen > lim - vpos - 16 {
+          return BsonError { msg: "invalid BSON dbpointer length" }
+        }
+        if data[vpos + 4 + slen - 1] != 0 {
+          return BsonError { msg: "BSON dbpointer missing NUL terminator" }
+        }
+        vend = vpos + 4 + slen + 12
       }
-      if self.bs[vpos + 4 + slen - 1] != 0 {
-        return BsonError { msg: "BSON dbpointer missing NUL terminator" }
+      else {
+        return BsonError { msg: "unknown BSON element type: ${t}" }
       }
-      vend = vpos + 4 + slen + 12
-    } else {
-      return BsonError { msg: "unknown BSON element type: ${t}" }
     }
-    if vend > self.elem_limit {
+    if vend > lim {
       return BsonError { msg: "BSON element overran document boundary" }
     }
     self.tag = t
@@ -847,14 +892,25 @@ pub class BsonIter {
     ObjectId { bytes: self.bs.slice(self.val_pos, self.val_pos + 12) }
   }
 
-  pub fn sub_iter: BsonIter | BsonError {
+  pub fn reset_sub(dst: BsonIter): Void | BsonError {
     if self.tag != type_document && self.tag != type_array {
       return BsonError { msg: "BsonIter element is not a nested document or array" }
     }
-    sub = BsonIter.open(self.bs, self.val_pos, self.depth + 1)?
-    if sub.elem_limit + 1 != self.val_end {
+    src_bs = self.bs
+    src_pos = self.val_pos
+    expected_end = self.val_end
+    next_depth = self.depth + 1
+    expected_len = expected_end - src_pos
+    if expected_len < 5 || src_pos < 0 || expected_end > src_bs.size || src_bs.read_i32_le(src_pos) != expected_len {
       return BsonError { msg: "BsonIter nested document length mismatch" }
     }
+    dst.reset(src_bs, offset: src_pos, depth: next_depth)?
+    nil
+  }
+
+  pub fn sub_iter: BsonIter | BsonError {
+    sub = BsonIter.empty()
+    self.reset_sub(sub)?
     sub
   }
 }

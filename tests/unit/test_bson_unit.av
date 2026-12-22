@@ -240,6 +240,58 @@ fn main: Int {
     bad_str.push_byte(0)
     it_bs = BsonIter.open(bad_str.to_bytes()) else e { panic(e.message()) }
     if _ = it_bs.next() { t.fail("non-NUL string") } else _ { t.check(true, "BsonIter rejects non-NUL terminated string") }
+
+    // BsonIter.empty + reset + reset_sub + long key (>16 bytes) fallback
+    long_doc = Document.new()
+    _ = long_doc.push("very_long_bson_field_name_over_sixteen_bytes", BsonValue.int32(77))
+    nested_sub = Document.new()
+    _ = nested_sub.push("inner", BsonValue.str("ok"))
+    _ = long_doc.push("nested", BsonValue.doc(nested_sub))
+    long_bs = encode(long_doc) else e { panic(e.message()) }
+
+    reuse_it = BsonIter.empty()
+    reuse_sub = BsonIter.empty()
+    reuse_it.reset(long_bs) else e { panic(e.message()) }
+    rn1 = reuse_it.next() else _ { false }
+    t.check(rn1, "reuse_it first elem")
+    rk1 = reuse_it.key() else _ { "" }
+    t.check_eq(rk1, "very_long_bson_field_name_over_sixteen_bytes", "long key >16 bytes")
+    rv1 = reuse_it.read_i32() else _ { 0 }
+    t.check_eq(rv1, 77, "long key value")
+    rn2 = reuse_it.next() else _ { false }
+    t.check(rn2, "reuse_it second elem")
+    reuse_it.reset_sub(reuse_sub) else e { panic(e.message()) }
+    rs1 = reuse_sub.next() else _ { false }
+    t.check(rs1, "reuse_sub first elem")
+    rsv1 = reuse_sub.read_str() else _ { "" }
+    t.check_eq(rsv1, "ok", "reuse_sub value")
+    rs2 = reuse_sub.next() else _ { true }
+    t.check(!rs2, "reuse_sub end")
+    rn3 = reuse_it.next() else _ { true }
+    t.check(!rn3, "reuse_it end")
+    // Aliasing descent: it.reset_sub(it) must work safely
+    alias_it = BsonIter.open(long_bs) else e { panic(e.message()) }
+    _ = alias_it.next() else _ { false }
+    _ = alias_it.next() else _ { false }
+    alias_it.reset_sub(alias_it) else e { panic(e.message()) }
+    a_has = alias_it.next() else _ { false }
+    t.check(a_has, "aliasing it.reset_sub(it) descends into nested doc")
+    a_val = alias_it.read_str() else _ { "" }
+    t.check_eq(a_val, "ok", "aliasing it.reset_sub(it) reads nested value")
+
+    // Error paths on reset / reset_sub
+    switch reuse_it.reset("123".bytes) {
+      case BsonError { t.check(true, "reset rejects short buffer") }
+      else { t.fail("short reset") }
+    }
+    switch reuse_it.reset(long_bs, depth: -1) {
+      case BsonError { t.check(true, "reset rejects negative depth") }
+      else { t.fail("negative depth reset") }
+    }
+    switch reuse_it.reset(long_bs, depth: 200) {
+      case BsonError { t.check(true, "reset rejects excessive depth") }
+      else { t.fail("deep reset") }
+    }
     nil
   })
 

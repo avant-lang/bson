@@ -55,7 +55,7 @@ No system C libraries are required.
 For latency-sensitive paths (such as database drivers and HTTP adapters), avoid intermediate `Document` trees completely:
 
 - **`BsonWriter`:** Encodes directly into a single growable `Buf` with `begin_doc()` / `end_doc(start)` length back-patching (`write_oid`, `write_string`, `write_int32`, `write_int64`, `write_double`, `write_bool`, `write_null`, `write_datetime`, `write_binary`, `write_value`).
-- **`BsonIter`:** Walks raw BSON `Bytes` in-place with zero `Document` or array allocations (`BsonIter.open(bs)`, `next()`, `tag`, `key()`, `read_i32()`, `read_i64()`, `read_f64()`, `read_bool()`, `read_str()`, `read_oid()`, `sub_iter()`).
+- **`BsonIter`:** Walks raw BSON `Bytes` in-place with zero `Document` or array allocations (`BsonIter.open(bs)`, `BsonIter.empty()`, `reset(bs)`, `reset_sub(dst)`, `next()`, `tag`, `key()`, `read_i32()`, `read_i64()`, `read_f64()`, `read_bool()`, `read_str()`, `read_oid()`, `sub_iter()`). Reuse a cursor across documents via `reset` / `reset_sub` for zero-allocation scanning.
 
 ## Extended JSON v2 (Canonical & Relaxed)
 
@@ -71,12 +71,12 @@ For latency-sensitive paths (such as database drivers and HTTP adapters), avoid 
 
 | Workload | C `libbson2` | Crystal `alumna/bson.cr` | Pure Avant `avant-bson` | Avant vs C | Avant vs Crystal |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `enc_small` (500,000 flat docs) | 236 ms | 415 ms | **194 ms** | **1.22× faster** | **2.14× faster** |
-| `dec_small` (500,000 flat docs) | 83 ms | 312 ms | **147 ms** | 0.56× | **2.12× faster** |
-| `enc_nested` (100,000 nested + array + 256B bin) | 137 ms | 235 ms | **98 ms** | **1.40× faster** | **2.40× faster** |
-| `dec_nested` (100,000 nested + array + 256B bin) | 35 ms | 179 ms | **63 ms** | 0.56× | **2.84× faster** |
-| **Total wall time** | 491 ms | 1,141 ms | **502 ms** | **0.98× of C** | **2.27× faster** |
-| **Peak RSS** | 1.97 MB | 4.06 MB | **2.99 MB** | 1.52× | **26% less RSS** |
+| `enc_small` (500,000 flat docs) | 238 ms | 415 ms | **202 ms** | **1.18× faster** | **2.05× faster** |
+| `dec_small` (500,000 flat docs) | 83 ms | 312 ms | **81 ms** | **1.02× faster** | **3.85× faster** |
+| `enc_nested` (100,000 nested + array + 256B bin) | 138 ms | 235 ms | **95 ms** | **1.45× faster** | **2.47× faster** |
+| `dec_nested` (100,000 nested + array + 256B bin) | 36 ms | 179 ms | **34 ms** | **1.06× faster** | **5.26× faster** |
+| **Total wall time** | 495 ms | 1,141 ms | **412 ms** | **1.20× faster** | **2.77× faster** |
+| **Peak RSS** | 1.91 MiB | 4.06 MiB | **2.93 MiB** | 1.53× | **28% less RSS** |
 
 ## Testing, Coverage & Mutation
 

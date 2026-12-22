@@ -1,10 +1,10 @@
 // Pure-Avant BSON 1.1 release benchmark (apples-to-apples vs C libbson2 and Crystal alumna/bson.cr).
 
-import bson { Binary, BsonIter, BsonValue, BsonWriter, DateTime, Document, ObjectId, decode, encode, subtype_generic, type_array, type_document }
+import bson { Binary, BsonError, BsonIter, BsonValue, BsonWriter, DateTime, Document, ObjectId, decode, encode, subtype_generic, type_array, type_document }
 import std.time
 
-fn walk_iter(bs: Bytes): Int {
-  it = BsonIter.open(bs) else _ { return 0 }
+fn walk_iter(it: BsonIter, sub: BsonIter, bs: Bytes): Int {
+  it.reset(bs) else _ { return 0 }
   cnt = 0
   while true {
     more = it.next() else _ { break }
@@ -13,13 +13,15 @@ fn walk_iter(bs: Bytes): Int {
     }
     cnt += 1
     if it.tag == type_document || it.tag == type_array {
-      if sub = it.sub_iter() {
-        while true {
-          smore = sub.next() else _ { break }
-          if !smore { break }
-          cnt += 1
+      switch it.reset_sub(sub) {
+        case BsonError { }
+        else {
+          while true {
+            smore = sub.next() else _ { break }
+            if !smore { break }
+            cnt += 1
+          }
         }
-      } else _ {
       }
     }
   }
@@ -113,9 +115,11 @@ fn main {
   dt_enc_small = time.now().diff_ms(t0)
 
   // 2. decode_small (500k zero-copy BsonIter, apples-to-apples with C bson_iter_t & Crystal BSON.view)
+  it = BsonIter.empty()
+  sub = BsonIter.empty()
   t1 = time.now()
   for _i in 0..n_small {
-    sink += walk_iter(small_bytes)
+    sink += walk_iter(it, sub, small_bytes)
   }
   dt_dec_small = time.now().diff_ms(t1)
 
@@ -131,7 +135,7 @@ fn main {
   // 4. decode_nested (100k zero-copy BsonIter)
   t3 = time.now()
   for _i in 0..n_nested {
-    sink += walk_iter(nested_bytes)
+    sink += walk_iter(it, sub, nested_bytes)
   }
   dt_dec_nested = time.now().diff_ms(t3)
 
