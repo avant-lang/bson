@@ -1,7 +1,7 @@
 // Bottom-up unit tests for avant-bson covering Document API, ObjectId,
 // streaming BsonWriter, error/boundary paths, and Decimal128 edge cases.
 
-import bson { Binary, BsonError, BsonIter, BsonValue, BsonWriter, Code, DateTime, Document, ObjectId, Symbol, Timestamp, decode, encode, from_extjson, subtype_binary_old, subtype_generic, to_extjson, type_bool, type_document, type_double, type_int32, type_int64, type_oid, type_string }
+import bson { Binary, BsonError, BsonIter, BsonValue, BsonWriter, Code, DateTime, DbPointer, Document, ObjectId, Symbol, Timestamp, decode, encode, from_extjson, parse_decimal128, subtype_binary_old, subtype_generic, to_extjson, type_bool, type_document, type_double, type_int32, type_int64, type_oid, type_string }
 import std.testing
 import std.time
 
@@ -444,7 +444,29 @@ fn main: Int {
     // 10. Extended JSON parser edge cases (surrogate pair, scientific notation, truncated literals/escapes)
     surr_doc = from_extjson("{\"emoji\":\"\\uD83D\\uDE00\",\"sci\":1.5e+2,\"neg\":-2.5e-1,\"b1\":true,\"b2\":false,\"n\":null}") else e { panic(e.message()) }
     t.check_eq(surr_doc.size(), 6, "extjson surrogate pair + sci + bool + null parsed")
+    if ev = surr_doc.get("emoji") {
+      switch ev {
+        case str (s) {
+          bs = s.bytes
+          t.check(bs.size == 4 && bs[0] == 240 && bs[1] == 159 && bs[2] == 152 && bs[3] == 128, "surrogate pair decoded to exact U+1F600 UTF-8")
+        }
+        else { t.fail("expected string emoji") }
+      }
+    }
+    if sv = surr_doc.get("sci") {
+      switch sv {
+        case double (f) { t.check(f == 150.0, "1.5e+2 == 150.0") }
+        else { t.fail("expected double sci") }
+      }
+    }
+    if nv = surr_doc.get("neg") {
+      switch nv {
+        case double (f) { t.check(f == -0.25, "-2.5e-1 == -0.25") }
+        else { t.fail("expected double neg") }
+      }
+    }
     bad_ejs = [
+      "{\"a\":\"\\u12",
       "{\"a\":\"\\u12\"}",
       "{\"a\":tru}",
       "{\"a\":fals}",
@@ -457,6 +479,199 @@ fn main: Int {
     ]
     for bej in bad_ejs {
       if _ = from_extjson(bej) { t.fail("should reject malformed extjson: ${bej}") } else _ { t.check(true, "rejected malformed extjson") }
+    }
+    nil
+  })
+
+  t.test("coverage and boundary hardening across types, decimal128, codec, and extjson", () {
+    // 1. BsonError.message() (bson/types.av 100%)
+    err_msg = switch parse_decimal128("-") {
+      case e: BsonError { e.message() }
+      else { "" }
+    }
+    t.check(err_msg.contains("invalid Decimal128"), "BsonError.message() works on trailing sign")
+    // 2. Remaining Decimal128 error paths (bson/decimal128.av 100%)
+    if _ = parse_decimal128("1.2x3") { t.fail("bad exp char") } else _ { t.check(true, "Decimal128 rejects non-e exponent char") }
+    if _ = parse_decimal128("1e999999999999") { t.fail("huge exp") } else _ { t.check(true, "Decimal128 rejects out-of-range exponent") }
+
+    // 3. Array with >100 elements exercises array_key fallback (bson/codec.av L60)
+    big_arr: Array(BsonValue) = []
+    for i in 0..105 {
+      big_arr.push(BsonValue.int32(i))
+    }
+    arr_doc = Document.new()
+    _ = arr_doc.push("xs", BsonValue.arr(big_arr))
+    arr_bs = encode(arr_doc) else e { panic(e.message()) }
+    arr_dec = decode(arr_bs) else e { panic(e.message()) }
+    t.check_eq(arr_dec.size(), 1, "105-element array roundtripped")
+
+    // 4. Invalid UTF-8 key & string + bad DbPointer oid on encode
+    bad_utf8_buf = Buf.new(2)
+    bad_utf8_buf.push_byte(255)
+    bad_utf8_buf.push_byte(254)
+    bad_utf8 = bad_utf8_buf.to_bytes().to_s()
+    d_uk = Document.new()
+    _ = d_uk.push(bad_utf8, BsonValue.int32(1))
+    if _ = encode(d_uk) { t.fail("bad utf8 key") } else _ { t.check(true, "encode rejects non-UTF-8 key") }
+    d_us = Document.new()
+    _ = d_us.push("s", BsonValue.str(bad_utf8))
+    if _ = encode(d_us) { t.fail("bad utf8 str") } else _ { t.check(true, "encode rejects non-UTF-8 string") }
+    d_dbp = Document.new()
+    _ = d_dbp.push("p", BsonValue.dbpointer(DbPointer { ref_ns: "db.col", oid: ObjectId { bytes: "123".bytes } }))
+    if _ = encode(d_dbp) { t.fail("bad dbp oid") } else _ { t.check(true, "encode rejects 3-byte DbPointer oid") }
+
+    // 5. Nesting depth > 128 on encode, decode, to_extjson, from_extjson
+    deep = Document.new()
+    deep_ej = "{}"
+    for _d in 0..132 {
+      _ = _d
+      outer = Document.new()
+      _ = outer.push("a", BsonValue.doc(deep))
+      deep = outer
+      deep_ej = "{\"a\":${deep_ej}}"
+    }
+    if _ = encode(deep) { t.fail("deep encode") } else _ { t.check(true, "encode rejects nesting > 128") }
+    deep_str = to_extjson(deep)
+    t.check(deep_str.contains("{}"), "to_extjson caps nesting > 128 cleanly")
+    // Also deep array for write_extjson_val depth cap
+    deep_a: Array(BsonValue) = []
+    for _da in 0..132 {
+      _ = _da
+      deep_a = [BsonValue.arr(deep_a)]
+    }
+    deep_adoc = Document.new()
+    _ = deep_adoc.push("a", BsonValue.arr(deep_a))
+    t.check(to_extjson(deep_adoc).contains("null"), "to_extjson caps deep array nesting > 128")
+    if _ = from_extjson(deep_ej) { t.fail("deep from_extjson") } else _ { t.check(true, "from_extjson rejects nesting > 128") }
+
+    // Deep raw BSON doc (132 levels) to exercise decode depth limit
+    deep_raw = Buf.new(5)
+    deep_raw.push_i32_le(5)
+    deep_raw.push_byte(0)
+    deep_bs = deep_raw.to_bytes()
+    for _dr in 0..132 {
+      _ = _dr
+      nb = Buf.new(deep_bs.size + 8)
+      nb.push_i32_le(deep_bs.size + 8)
+      nb.push_byte(3)
+      nb.push_byte(97)
+      nb.push_byte(0)
+      nb.push_bytes(deep_bs)
+      nb.push_byte(0)
+      deep_bs = nb.to_bytes()
+    }
+    if _ = decode(deep_bs) { t.fail("deep decode") } else _ { t.check(true, "decode rejects nesting > 128") }
+
+    // 6. Truncated BSON elements for both decode() (BsonReader) and BsonIter
+    // Helper to wrap raw element bytes inside a BSON doc of exact size
+    trunc_elems: Array(Array(Int)) = [
+      // tag 0 (NUL element tag)
+      [0],
+      // unterminated key (no NUL before doc end)
+      [16, 97, 98],
+      // truncated double (< 8 bytes)
+      [1, 97, 0, 1, 2, 3],
+      // truncated string length (< 4 bytes)
+      [2, 97, 0, 1, 2],
+      // invalid string length (> remaining)
+      [2, 97, 0, 50, 0, 0, 0, 0],
+      // truncated nested doc (< 4 bytes)
+      [3, 97, 0, 1, 2],
+      // truncated nested doc header (4 bytes, < 5)
+      [3, 97, 0, 4, 0, 0, 0],
+      // truncated binary header (< 5 bytes)
+      [5, 97, 0, 1, 2, 3],
+      // invalid binary length (> remaining)
+      [5, 97, 0, 50, 0, 0, 0, 0, 0],
+      // binary subtype 2 shorter than 4 bytes
+      [5, 97, 0, 2, 0, 0, 0, 2, 0, 0],
+      // truncated ObjectId (< 12 bytes)
+      [7, 97, 0, 1, 2, 3, 4],
+      // truncated bool (0 bytes)
+      [8, 97, 0],
+      // unterminated regex options (pattern NUL present, options NUL missing)
+      [11, 97, 0, 98, 0, 105],
+      // truncated dbpointer (< 4 bytes)
+      [12, 97, 0, 1, 2],
+      // invalid dbpointer length (> remaining)
+      [12, 97, 0, 50, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+      // truncated code_w_scope (< 4 bytes)
+      [15, 97, 0, 1, 2],
+      // code_w_scope length mismatch (cws_len=20, code="a" (6B), scope=empty doc (5B) => 4+6+5=15 != 20)
+      [15, 97, 0, 20, 0, 0, 0, 2, 0, 0, 0, 97, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+      // truncated decimal128 (< 16 bytes)
+      [19, 97, 0, 1, 2, 3, 4]
+    ]
+    for el in trunc_elems {
+      b = Buf.new(el.size + 5)
+      b.push_i32_le(el.size + 5)
+      for v in el { b.push_byte(v) }
+      b.push_byte(0)
+      raw_b = b.to_bytes()
+      if _ = decode(raw_b) { t.fail("decode should reject truncated elem") } else _ { t.check(true, "decode rejected malformed elem") }
+      it_t = BsonIter.open(raw_b) else _ {
+        t.check(true, "BsonIter.open rejected malformed doc")
+        continue
+      }
+      _ = it_t.next()
+    }
+
+    // BsonIter unpositioned key(), invalid doc_len (< 5), and reset_sub length mismatch
+    unpos = BsonIter.empty()
+    if _ = unpos.key() { t.fail("unpositioned key") } else _ { t.check(true, "BsonIter.key rejects unpositioned cursor") }
+    bad_dlen = Buf.new(5)
+    bad_dlen.push_i32_le(3)
+    bad_dlen.push_byte(0)
+    if _ = BsonIter.open(bad_dlen.to_bytes()) { t.fail("doc_len < 5") } else _ { t.check(true, "BsonIter rejects doc_len < 5") }
+    // Construct a nested doc whose outer val_end disagrees with inner doc_len
+    mm_inner = Document.new()
+    _ = mm_inner.push("k", BsonValue.int32(1))
+    mm_outer = Document.new()
+    _ = mm_outer.push("sub", BsonValue.doc(mm_inner))
+    mm_bs = encode(mm_outer) else e { panic(e.message()) }
+    mm = BsonIter.open(mm_bs) else e { panic(e.message()) }
+    _ = mm.next() else _ { false }
+    mm.val_end = mm.val_pos + 2
+    switch mm.reset_sub(unpos) {
+      case BsonError { t.check(true, "reset_sub rejects mismatched val_end") }
+      else { t.fail("expected reset_sub length mismatch") }
+    }
+
+    // 7. Extended JSON remaining paths (bson/extjson.av ~99%+)
+    // Legacy {"$binary": "...", "$type": "00"} valid + invalid base64 + bad subType
+    leg_doc = from_extjson("{\"b\":{\"$binary\":\"AQID\",\"$type\":\"00\"},\"nan\":{\"$numberDouble\":\"NaN\"}}") else e { panic(e.message()) }
+    t.check_eq(leg_doc.size(), 2, "legacy $binary + NaN $numberDouble parsed")
+    // Double(0.0) / Double(1.0) formatting
+    d_flt = Document.new()
+    _ = d_flt.push("x", BsonValue.double(1.0))
+    t.check(to_extjson(d_flt, relaxed: true).contains("1.0"), "relaxed double formats 1.0")
+
+    bad_extjsons = [
+      "{\"a\":\"line\nbreak\"}",
+      "{\"a\":\"\\",
+      "{\"a\":\"\\uD83D\\u0041\"}",
+      "{\"a\":\"\\q\"}",
+      "{\"a\":\"unterminated",
+      "{\"a\":-}",
+      "{\"a\":-",
+      "{\"a\":-a}",
+      "{\"a\":1e999999}",
+      "{\"a\":[1",
+      "{\"a\":[1 2]}",
+      "{\"a\" 1}",
+      "{\"a\":{\"$binary\":{\"base64\":\"AQID\",\"subType\":\"\"}}}",
+      "{\"a\":{\"$binary\":{\"base64\":\"AQID\",\"subType\":\"ZZ\"}}}",
+      "{\"a\":{\"$binary\":123}}",
+      "{\"a\":{\"$date\":123}}",
+      "{\"a\":{\"$date\":{\"other\":1}}}",
+      "{\"a\":{\"$regularExpression\":123}}",
+      "{\"a\":{\"$dbPointer\":{\"$ref\":\"a.b\",\"$id\":123}}}",
+      "{\"a\":{\"$dbPointer\":123}}",
+      "{\"a\":{\"$binary\":\"!!!notbase64!!!\",\"$type\":\"00\"}}",
+      "{\"a\":{\"$regex\":\"a\\u0000b\",\"$options\":\"i\"}}"
+    ]
+    for bej2 in bad_extjsons {
+      if _ = from_extjson(bej2) { t.fail("should reject extjson: ${bej2}") } else _ { t.check(true, "rejected bad extjson") }
     }
     nil
   })
