@@ -34,7 +34,7 @@ jobs:
         run: avant test --coverage --junit junit.xml tests/
 
       - name: Mutation Testing
-        run: avant test --mutate --jobs 4 --mutate-filter bson/ --mutate-min 75 tests/
+        run: avant test --mutate --jobs 4 --mutate-filter bson/ --mutate-min 80 tests/
 
       - name: Upload coverage to Codecov (soft)
         if: always() && hashFiles('coverage/lcov.info') != ''
