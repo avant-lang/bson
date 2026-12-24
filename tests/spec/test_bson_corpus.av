@@ -2,7 +2,7 @@
 // Exercises valid round-trips (canonical/degenerate BSON, canonical/relaxed/degenerate
 // Extended JSON), decodeErrors, and parseErrors across all 21 BSON 1.1 types.
 
-import bson
+import bson { BsonError, BsonIter, decode, encode, from_extjson, parse_decimal128, to_extjson, type_array, type_document }
 import std.fs
 import std.hex
 import std.json
@@ -94,6 +94,23 @@ fn json_eq(a: json.Json, b: json.Json): Bool {
   false
 }
 
+fn iter_walk_doc(it: BsonIter): Int | BsonError {
+  top = 0
+  while true {
+    more = it.next()?
+    if !more {
+      break
+    }
+    _ = it.key()?
+    if it.tag == type_document || it.tag == type_array {
+      sub = it.sub_iter()?
+      _ = iter_walk_doc(sub)?
+    }
+    top += 1
+  }
+  top
+}
+
 fn extjson_equiv(actual: String, expected: String): Bool {
   if actual == expected {
     return true
@@ -146,12 +163,28 @@ fn main: Int {
             failures += 1
             continue
           }
-          doc = bson.decode(c_bytes) else e {
+          doc = decode(c_bytes) else e {
             t.fail("${fname} [${desc}]: decode(canonical_bson) failed: ${e.message()}")
             failures += 1
             continue
           }
-          re_bytes = bson.encode(doc) else e {
+          // Verify zero-copy BsonIter agrees with decode() on every valid corpus document.
+          bit = BsonIter.open(c_bytes) else e {
+            t.fail("${fname} [${desc}]: BsonIter.open(canonical_bson) failed: ${e.message()}")
+            failures += 1
+            continue
+          }
+          it_cnt = iter_walk_doc(bit) else e {
+            t.fail("${fname} [${desc}]: BsonIter walk failed: ${e.message()}")
+            failures += 1
+            continue
+          }
+          if it_cnt != doc.size() {
+            t.fail("${fname} [${desc}]: BsonIter count ${it_cnt} != doc.size() ${doc.size()}")
+            failures += 1
+            continue
+          }
+          re_bytes = encode(doc) else e {
             t.fail("${fname} [${desc}]: encode(doc) failed: ${e.message()}")
             failures += 1
             continue
@@ -164,19 +197,19 @@ fn main: Int {
           }
 
           if want_cej = c_ej {
-            got_cej = bson.to_extjson(doc, relaxed: false)
+            got_cej = to_extjson(doc, relaxed: false)
             if !extjson_equiv(got_cej, want_cej) {
               t.fail("${fname} [${desc}]: canonical_extjson mismatch: got ${got_cej}, want ${want_cej}")
               failures += 1
               continue
             }
             if !lossy {
-              parsed_cej = bson.from_extjson(want_cej) else e {
+              parsed_cej = from_extjson(want_cej) else e {
                 t.fail("${fname} [${desc}]: from_extjson(canonical_extjson) failed: ${e.message()}")
                 failures += 1
                 continue
               }
-              cej_bytes = bson.encode(parsed_cej) else e {
+              cej_bytes = encode(parsed_cej) else e {
                 t.fail("${fname} [${desc}]: encode(from_extjson) failed: ${e.message()}")
                 failures += 1
                 continue
@@ -190,19 +223,19 @@ fn main: Int {
           }
 
           if want_rej = r_ej {
-            got_rej = bson.to_extjson(doc, relaxed: true)
+            got_rej = to_extjson(doc, relaxed: true)
             if !extjson_equiv(got_rej, want_rej) {
               t.fail("${fname} [${desc}]: relaxed_extjson mismatch: got ${got_rej}, want ${want_rej}")
               failures += 1
               continue
             }
             if !lossy {
-              parsed_rej = bson.from_extjson(want_rej) else e {
+              parsed_rej = from_extjson(want_rej) else e {
                 t.fail("${fname} [${desc}]: from_extjson(relaxed_extjson) failed: ${e.message()}")
                 failures += 1
                 continue
               }
-              got_rej2 = bson.to_extjson(parsed_rej, relaxed: true)
+              got_rej2 = to_extjson(parsed_rej, relaxed: true)
               if !extjson_equiv(got_rej2, want_rej) {
                 t.fail("${fname} [${desc}]: relaxed roundtrip mismatch: got ${got_rej2}, want ${want_rej}")
                 failures += 1
@@ -213,12 +246,12 @@ fn main: Int {
 
           if deg_hex = d_bson_hex {
             d_bytes = hex.decode(deg_hex) else _ { continue }
-            d_doc = bson.decode(d_bytes) else e {
+            d_doc = decode(d_bytes) else e {
               t.fail("${fname} [${desc}]: decode(degenerate_bson) failed: ${e.message()}")
               failures += 1
               continue
             }
-            d_re = bson.encode(d_doc) else e {
+            d_re = encode(d_doc) else e {
               t.fail("${fname} [${desc}]: encode(degenerate_bson) failed: ${e.message()}")
               failures += 1
               continue
@@ -232,12 +265,12 @@ fn main: Int {
 
           if deg_ej = d_ej {
             if !lossy {
-              d_doc2 = bson.from_extjson(deg_ej) else e {
+              d_doc2 = from_extjson(deg_ej) else e {
                 t.fail("${fname} [${desc}]: from_extjson(degenerate_extjson) failed: ${e.message()}")
                 failures += 1
                 continue
               }
-              d_re2 = bson.encode(d_doc2) else e {
+              d_re2 = encode(d_doc2) else e {
                 t.fail("${fname} [${desc}]: encode(degenerate_extjson) failed: ${e.message()}")
                 failures += 1
                 continue
@@ -259,7 +292,7 @@ fn main: Int {
           bad_hex = json_str_field(dc, "bson") ?? ""
           total_decode_err += 1
           bad_bytes = hex.decode(bad_hex) else _ { continue }
-          if _ = bson.decode(bad_bytes) {
+          if _ = decode(bad_bytes) {
             t.fail("${fname} [${desc}]: decodeError was unexpectedly accepted (${bad_hex})")
             failures += 1
           } else _ {
@@ -274,13 +307,13 @@ fn main: Int {
           raw_s = json_str_field(pc, "string") ?? ""
           total_parse_err += 1
           if bson_type == "0x13" {
-            if _ = bson.parse_decimal128(raw_s) {
+            if _ = parse_decimal128(raw_s) {
               t.fail("${fname} [${desc}]: parse_decimal128 unexpectedly accepted '${raw_s}'")
               failures += 1
             } else _ {
             }
           } else {
-            if _ = bson.from_extjson(raw_s) {
+            if _ = from_extjson(raw_s) {
               t.fail("${fname} [${desc}]: from_extjson unexpectedly accepted '${raw_s}'")
               failures += 1
             } else _ {
